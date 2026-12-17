@@ -1,0 +1,29 @@
+# ModMCP ProGuard / R8 Rules
+-keep class com.uamt.mcp.** { *; }
+-keep class com.android.apksig.** { *; }
+-keep class com.android.tools.smali.** { *; }
+-keep class com.reandroid.** { *; }
+-keep class com.google.common.collect.** { *; }
+
+-dontwarn com.android.apksig.**
+-dontwarn com.android.tools.smali.**
+-dontwarn com.reandroid.**
+-dontwarn com.google.guava.**
+-dontwarn com.google.common.**
+-dontwarn javax.annotation.**
+-dontwarn org.checkerframework.**
+-dontwarn com.google.errorprone.**
+-dontwarn com.google.j2objc.**
+-dontwarn org.antlr.**
+-dontwarn com.beust.jcommander.**
+-dontwarn java.lang.invoke.StringConcatFactory
+-dontwarn javax.lang.model.**
+-dontwarn java.lang.management.**
+-dontwarn java.beans.**
+-dontwarn java.nio.file.**
+-dontwarn java.awt.**
+-dontwarn javax.swing.**
+-dontwarn org.w3c.**
+-dontwarn org.xml.**
+-dontwarn sun.misc.**
+-ignorewarnings
