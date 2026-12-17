@@ -153,7 +153,7 @@ object Il2CppParser {
             var methodCount = 0
             var fieldCount = 0
             var images: List<ImageInfo> = emptyList()
-            var soResolver: CodeGenResolver? = null
+            var soResolver: Arm64CodeGenResolver? = null
 
             if (isLegacyStructLayout) {
                 val typeStride = listOf(88, 92, 96, 100, 104, 84).firstOrNull { stride ->
