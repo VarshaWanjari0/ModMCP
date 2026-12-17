@@ -25,7 +25,7 @@ jobs:
 
       - name: Build release APK (no native libs / ultra small)
         run: |
-          gradle assembleRelease --no-daemon --stacktrace
+          gradle assembleRelease --no-daemon --max-workers=2 --stacktrace
           APK=$(find app/build/outputs/apk/release -name '*.apk' | head -n 1)
           test -f "$APK"
           mkdir -p dist
