@@ -10,6 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 
 /**
@@ -94,6 +95,12 @@ object BundleMerger {
                 val merged = bundle.mergeModules(true)
                 merged.apkSignatureBlock = null
                 merged.writeApk(mergedUnsigned)
+            }
+
+            ZipFile(mergedUnsigned).use { zf ->
+                require(zf.size() > 0 && zf.getEntry("AndroidManifest.xml") != null) {
+                    "Bundle merge produced invalid APK without AndroidManifest.xml (entries=${zf.size()})"
+                }
             }
 
             val perf = PerfConfig.profile(context)

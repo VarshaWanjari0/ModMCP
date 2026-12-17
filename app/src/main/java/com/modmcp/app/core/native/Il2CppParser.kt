@@ -126,129 +126,174 @@ object Il2CppParser {
     ): JSONObject {
         RandomAccessFile(metadataFile, "r").use { raf ->
             val hdr = readHeader(raf)
-            val strTable = ByteArray(hdr.stringSize.coerceIn(0, 32 * 1024 * 1024)).also {
-                raf.seek(hdr.stringOffset.toLong())
-                raf.readFully(it)
-            }
+            val fileLen = raf.length()
+            val isLegacyStructLayout = hdr.version in 24..31
 
-            val typeStride = listOf(88, 92, 96, 100, 104, 84).firstOrNull { stride ->
-                if (hdr.typeDefinitionsSize <= 0 || hdr.typeDefinitionsSize % stride != 0) return@firstOrNull false
-                raf.seek(hdr.typeDefinitionsOffset.toLong())
-                val buf = ByteArray(stride * minOf(5, hdr.typeDefinitionsSize / stride))
-                raf.readFully(buf)
-                val bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN)
-                val nIdx = bb.getInt(0)
-                val nsIdx = bb.getInt(4)
-                nIdx in 0 until strTable.size && nsIdx in 0 until strTable.size &&
-                    readStringAt(strTable, nIdx).all { it.code in 32..126 }
-            } ?: 88
-
-            val methodStride = when {
-                hdr.version >= 29 && hdr.methodsSize % 32 == 0 -> 32
-                hdr.methodsSize % 40 == 0 -> 40
-                hdr.methodsSize % 36 == 0 -> 36
-                hdr.methodsSize % 32 == 0 -> 32
-                else -> 40
-            }
+            val strTable = if (
+                hdr.stringOffset > 0 && hdr.stringSize > 0 &&
+                hdr.stringOffset.toLong() + hdr.stringSize <= fileLen &&
+                hdr.stringSize <= 32 * 1024 * 1024
+            ) {
+                ByteArray(hdr.stringSize).also {
+                    raf.seek(hdr.stringOffset.toLong())
+                    raf.readFully(it)
+                }
+            } else ByteArray(0)
 
             val q = query?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
             val sc = scope.lowercase().trim()
             val maxHits = limit.coerceIn(1, 300)
 
-            val typeCount = if (hdr.typeDefinitionsSize > 0) hdr.typeDefinitionsSize / typeStride else 0
-            val methodCount = if (hdr.methodsSize > 0) hdr.methodsSize / methodStride else 0
-            val fieldCount = if (hdr.fieldsSize > 0) hdr.fieldsSize / 12 else 0
-
-            val images = parseImages(raf, hdr, strTable)
-            val tdBuf = if (typeCount > 0 && hdr.typeDefinitionsSize <= 32 * 1024 * 1024) {
-                ByteArray(hdr.typeDefinitionsSize).also {
-                    raf.seek(hdr.typeDefinitionsOffset.toLong()); raf.readFully(it)
-                }
-            } else null
-
-            // Locate methodStart & method_count inside TypeDefinition to map methodDefIndex -> owning Type/Image
-            val typeMethodRanges = if (tdBuf != null && typeCount > 0 && methodCount > 0) {
-                detectTypeMethodRanges(tdBuf, typeStride, typeCount, methodCount)
-            } else null
-
             val typeMatches = JSONArray()
             val methodMatches = JSONArray()
             val stringLitMatches = JSONArray()
+            val stringTableMatches = JSONArray()
 
-            if ((sc == "all" || sc == "types" || sc == "classes") && tdBuf != null && q != null) {
-                val bb = ByteBuffer.wrap(tdBuf).order(ByteOrder.LITTLE_ENDIAN)
-                for (i in 0 until typeCount) {
-                    if (typeMatches.length() >= maxHits) break
-                    val base = i * typeStride
-                    if (base + 8 > tdBuf.size) break
-                    val name = readStringAt(strTable, bb.getInt(base))
-                    val ns = readStringAt(strTable, bb.getInt(base + 4))
-                    val full = if (ns.isEmpty()) name else "$ns.$name"
-                    if (full.lowercase().contains(q)) {
-                        val imgName = findImageForType(images, i)?.name ?: ""
-                        typeMatches.put(
-                            JSONObject()
-                                .put("typeIndex", i)
-                                .put("assembly", imgName)
-                                .put("name", full)
-                        )
-                    }
+            var typeCount = 0
+            var methodCount = 0
+            var fieldCount = 0
+            var images: List<ImageInfo> = emptyList()
+            var soResolver: CodeGenResolver? = null
+
+            if (isLegacyStructLayout) {
+                val typeStride = listOf(88, 92, 96, 100, 104, 84).firstOrNull { stride ->
+                    if (hdr.typeDefinitionsSize <= 0 || hdr.typeDefinitionsSize % stride != 0) return@firstOrNull false
+                    if (hdr.typeDefinitionsOffset.toLong() + hdr.typeDefinitionsSize > fileLen) return@firstOrNull false
+                    raf.seek(hdr.typeDefinitionsOffset.toLong())
+                    val buf = ByteArray(stride * minOf(5, hdr.typeDefinitionsSize / stride))
+                    raf.readFully(buf)
+                    val bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN)
+                    val nIdx = bb.getInt(0)
+                    val nsIdx = bb.getInt(4)
+                    nIdx in 0 until strTable.size && nsIdx in 0 until strTable.size &&
+                        readStringAt(strTable, nIdx).all { it.code in 32..126 }
+                } ?: 88
+
+                val methodStride = when {
+                    hdr.version >= 29 && hdr.methodsSize % 32 == 0 -> 32
+                    hdr.methodsSize % 40 == 0 -> 40
+                    hdr.methodsSize % 36 == 0 -> 36
+                    hdr.methodsSize % 32 == 0 -> 32
+                    else -> 40
                 }
-            }
 
-            // Prepare libil2cpp.so CodeGenModule resolver if ARM64 .so was supplied
-            val soResolver = if (libIl2CppFile != null && libIl2CppFile.exists() && images.isNotEmpty()) {
-                runCatching { buildArm64CodeGenResolver(libIl2CppFile, images.map { it.name }) }.getOrNull()
-            } else null
+                typeCount = if (hdr.typeDefinitionsSize > 0) hdr.typeDefinitionsSize / typeStride else 0
+                methodCount = if (hdr.methodsSize > 0) hdr.methodsSize / methodStride else 0
+                fieldCount = if (hdr.fieldsSize > 0) hdr.fieldsSize / 12 else 0
 
-            if ((sc == "all" || sc == "methods") && methodCount > 0 && q != null) {
-                val mBuf = ByteArray(hdr.methodsSize.coerceAtMost(48 * 1024 * 1024))
-                raf.seek(hdr.methodsOffset.toLong())
-                raf.readFully(mBuf)
-                val bb = ByteBuffer.wrap(mBuf).order(ByteOrder.LITTLE_ENDIAN)
-                val tdBb = tdBuf?.let { ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN) }
+                images = parseImages(raf, hdr, strTable)
+                val tdBuf = if (
+                    typeCount > 0 && hdr.typeDefinitionsSize <= 32 * 1024 * 1024 &&
+                    hdr.typeDefinitionsOffset.toLong() + hdr.typeDefinitionsSize <= fileLen
+                ) {
+                    ByteArray(hdr.typeDefinitionsSize).also {
+                        raf.seek(hdr.typeDefinitionsOffset.toLong()); raf.readFully(it)
+                    }
+                } else null
 
-                for (i in 0 until methodCount) {
-                    if (methodMatches.length() >= maxHits) break
-                    val base = i * methodStride
-                    if (base + methodStride > mBuf.size) break
-                    val nameIdx = bb.getInt(base)
-                    val mName = readStringAt(strTable, nameIdx)
-                    if (mName.isNotEmpty() && mName.lowercase().contains(q)) {
-                        val token = if (hdr.version >= 29) bb.getInt(base + 20) else bb.getInt(base + 24)
-                        val paramCount = if (hdr.version >= 29) bb.getShort(base + 30).toInt() else bb.getShort(base + 38).toInt()
+                val typeMethodRanges = if (tdBuf != null && typeCount > 0 && methodCount > 0) {
+                    detectTypeMethodRanges(tdBuf, typeStride, typeCount, methodCount)
+                } else null
 
-                        val declaringTypeIdx = if (typeMethodRanges != null) findTypeForMethod(typeMethodRanges, i) else -1
-                        val ownerClass = if (declaringTypeIdx >= 0 && tdBb != null) {
-                            val tb = declaringTypeIdx * typeStride
-                            val cn = readStringAt(strTable, tdBb.getInt(tb))
-                            val cns = readStringAt(strTable, tdBb.getInt(tb + 4))
-                            if (cns.isEmpty()) cn else "$cns.$cn"
-                        } else ""
-                        val ownerAsm = if (declaringTypeIdx >= 0) findImageForType(images, declaringTypeIdx)?.name ?: "" else ""
-
-                        val mObj = JSONObject()
-                            .put("methodDefIndex", i)
-                            .put("assembly", ownerAsm)
-                            .put("declaringType", ownerClass)
-                            .put("name", mName)
-                            .put("token", "0x" + Integer.toHexString(token))
-                            .put("paramCount", paramCount)
-
-                        if (soResolver != null && ownerAsm.isNotEmpty() && (token and 0xFF000000.toInt()) == 0x06000000) {
-                            val ridIdx = (token and 0x00FFFFFF) - 1
-                            val resolved = soResolver.resolveMethod(ownerAsm, ridIdx)
-                            if (resolved != null) {
-                                mObj.put("vaddrHex", "0x" + java.lang.Long.toHexString(resolved.first))
-                                mObj.put("fileOffsetHex", "0x" + java.lang.Long.toHexString(resolved.second))
-                            }
+                if ((sc == "all" || sc == "types" || sc == "classes") && tdBuf != null && q != null) {
+                    val bb = ByteBuffer.wrap(tdBuf).order(ByteOrder.LITTLE_ENDIAN)
+                    for (i in 0 until typeCount) {
+                        if (typeMatches.length() >= maxHits) break
+                        val base = i * typeStride
+                        if (base + 8 > tdBuf.size) break
+                        val name = readStringAt(strTable, bb.getInt(base))
+                        val ns = readStringAt(strTable, bb.getInt(base + 4))
+                        val full = if (ns.isEmpty()) name else "$ns.$name"
+                        if (full.lowercase().contains(q)) {
+                            val imgName = findImageForType(images, i)?.name ?: ""
+                            typeMatches.put(
+                                JSONObject()
+                                    .put("typeIndex", i)
+                                    .put("assembly", imgName)
+                                    .put("name", full)
+                            )
                         }
-                        methodMatches.put(mObj)
                     }
+                }
+
+                soResolver = if (libIl2CppFile != null && libIl2CppFile.exists() && images.isNotEmpty()) {
+                    runCatching { buildArm64CodeGenResolver(libIl2CppFile, images.map { it.name }) }.getOrNull()
+                } else null
+
+                if ((sc == "all" || sc == "methods") && methodCount > 0 && q != null &&
+                    hdr.methodsOffset.toLong() + hdr.methodsSize <= fileLen
+                ) {
+                    val mBuf = ByteArray(hdr.methodsSize.coerceAtMost(48 * 1024 * 1024))
+                    raf.seek(hdr.methodsOffset.toLong())
+                    raf.readFully(mBuf)
+                    val bb = ByteBuffer.wrap(mBuf).order(ByteOrder.LITTLE_ENDIAN)
+                    val tdBb = tdBuf?.let { ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN) }
+
+                    for (i in 0 until methodCount) {
+                        if (methodMatches.length() >= maxHits) break
+                        val base = i * methodStride
+                        if (base + methodStride > mBuf.size) break
+                        val nameIdx = bb.getInt(base)
+                        val mName = readStringAt(strTable, nameIdx)
+                        if (mName.isNotEmpty() && mName.lowercase().contains(q)) {
+                            val token = if (hdr.version >= 29) bb.getInt(base + 20) else bb.getInt(base + 24)
+                            val paramCount = if (hdr.version >= 29) bb.getShort(base + 30).toInt() else bb.getShort(base + 38).toInt()
+
+                            val declaringTypeIdx = if (typeMethodRanges != null) findTypeForMethod(typeMethodRanges, i) else -1
+                            val ownerClass = if (declaringTypeIdx >= 0 && tdBb != null) {
+                                val tb = declaringTypeIdx * typeStride
+                                val cn = readStringAt(strTable, tdBb.getInt(tb))
+                                val cns = readStringAt(strTable, tdBb.getInt(tb + 4))
+                                if (cns.isEmpty()) cn else "$cns.$cn"
+                            } else ""
+                            val ownerAsm = if (declaringTypeIdx >= 0) findImageForType(images, declaringTypeIdx)?.name ?: "" else ""
+
+                            val mObj = JSONObject()
+                                .put("methodDefIndex", i)
+                                .put("assembly", ownerAsm)
+                                .put("declaringType", ownerClass)
+                                .put("name", mName)
+                                .put("token", "0x" + Integer.toHexString(token))
+                                .put("paramCount", paramCount)
+
+                            if (soResolver != null && ownerAsm.isNotEmpty() && (token and 0xFF000000.toInt()) == 0x06000000) {
+                                val ridIdx = (token and 0x00FFFFFF) - 1
+                                val resolved = soResolver.resolveMethod(ownerAsm, ridIdx)
+                                if (resolved != null) {
+                                    mObj.put("vaddrHex", "0x" + java.lang.Long.toHexString(resolved.first))
+                                    mObj.put("fileOffsetHex", "0x" + java.lang.Long.toHexString(resolved.second))
+                                }
+                            }
+                            methodMatches.put(mObj)
+                        }
+                    }
+                }
+            } else if (q != null && strTable.isNotEmpty()) {
+                // Unity 6 (v32-v39+) still stores NUL-terminated class/method/namespace strings at stringOffset (0x18)
+                var pos = 0
+                while (pos < strTable.size && stringTableMatches.length() < maxHits) {
+                    var end = pos
+                    while (end < strTable.size && strTable[end].toInt() != 0) end++
+                    if (end > pos) {
+                        val s = String(strTable, pos, end - pos, Charsets.UTF_8)
+                        if (s.lowercase().contains(q)) {
+                            stringTableMatches.put(
+                                JSONObject()
+                                    .put("stringOffset", pos)
+                                    .put("value", if (s.length > 240) s.take(240) + "..." else s)
+                            )
+                        }
+                    }
+                    pos = end + 1
                 }
             }
 
-            if ((sc == "all" || sc == "strings") && hdr.stringLiteralSize > 0 && q != null) {
+            if ((sc == "all" || sc == "strings") && q != null &&
+                hdr.stringLiteralOffset > 0 && hdr.stringLiteralSize > 0 &&
+                hdr.stringLiteralDataOffset > 0 && hdr.stringLiteralDataSize > 0 &&
+                hdr.stringLiteralOffset.toLong() + hdr.stringLiteralSize <= fileLen &&
+                hdr.stringLiteralDataOffset.toLong() + hdr.stringLiteralDataSize <= fileLen
+            ) {
                 val litEntries = ByteArray(hdr.stringLiteralSize.coerceAtMost(16 * 1024 * 1024))
                 raf.seek(hdr.stringLiteralOffset.toLong()); raf.readFully(litEntries)
                 val litData = ByteArray(hdr.stringLiteralDataSize.coerceAtMost(32 * 1024 * 1024))
@@ -272,8 +317,9 @@ object Il2CppParser {
                 }
             }
 
-            return JSONObject()
+            val result = JSONObject()
                 .put("metadataVersion", hdr.version)
+                .put("supportedStructTables", isLegacyStructLayout)
                 .put("imageCount", images.size)
                 .put("typeCount", typeCount)
                 .put("methodCount", methodCount)
@@ -283,6 +329,15 @@ object Il2CppParser {
                 .put("typeMatches", typeMatches)
                 .put("methodMatches", methodMatches)
                 .put("stringLiteralMatches", stringLitMatches)
+                .put("stringTableMatches", stringTableMatches)
+
+            if (!isLegacyStructLayout) {
+                result.put(
+                    "warning",
+                    "Unity metadata v${hdr.version} (Unity 6) uses variable-width table layouts; fixed TypeDef/MethodDef struct decoding only supports v24-v31. String literal & symbol-string tables remain searchable; use r2_analyze, r2_search, and r2_decompile_c on libil2cpp.so for native functions."
+                )
+            }
+            return result
         }
     }
 

@@ -387,9 +387,19 @@ object DexSmaliEngine {
         }
     }
 
+    private fun prioritizedDexList(session: Session, dexName: String?): List<String> {
+        val allDexes = listDexNames(session)
+        val preferred = dexName?.trim()?.takeIf { it.isNotEmpty() } ?: return allDexes
+        return if (preferred in allDexes) {
+            listOf(preferred) + allDexes.filter { it != preferred }
+        } else {
+            allDexes
+        }
+    }
+
     fun deleteClass(session: Session, className: String, dexName: String? = null): JSONObject {
         val targetType = normalizeClassDesc(className)
-        val dexes = if (!dexName.isNullOrBlank()) listOf(dexName) else listDexNames(session)
+        val dexes = prioritizedDexList(session, dexName)
         for (dn in dexes) {
             val dex = loadDex(session, dn)
             if (dex.classes.any { it.type == targetType }) {
@@ -402,13 +412,17 @@ object DexSmaliEngine {
                     pool.writeTo(FileDataStore(tmpOut))
                     val bytes = tmpOut.readBytes()
                     session.stageBytes(dn, bytes)
-                    return JSONObject().put("deleted", true).put("dex", dn).put("class", targetType).put("dexSizeBytes", bytes.size)
+                    return JSONObject()
+                        .put("deleted", true)
+                        .put("dex", dn)
+                        .put("class", targetType)
+                        .put("dexSizeBytes", bytes.size)
                 } finally {
                     tmpOut.delete()
                 }
             }
         }
-        throw IllegalArgumentException("Class not found: $targetType")
+        throw IllegalArgumentException("Class not found across ${dexes.size} DEX file(s): $targetType")
     }
 
     fun injectStaticHook(
@@ -421,20 +435,35 @@ object DexSmaliEngine {
     ): JSONObject {
         val targetType = normalizeClassDesc(targetClass)
         val hookType = normalizeClassDesc(hookClass)
-        val dexes = if (!dexName.isNullOrBlank()) listOf(dexName) else listDexNames(session)
+        val rawTarget = targetMethod.trim()
+        val parenIdx = rawTarget.indexOf('(')
+        val matchName = if (parenIdx >= 0) rawTarget.substring(0, parenIdx) else rawTarget
+        val matchSig = if (parenIdx >= 0) rawTarget.substring(parenIdx) else null
+        val cleanHookMethod = hookMethod.trim().substringBefore('(')
+        val dexes = prioritizedDexList(session, dexName)
 
         for (dn in dexes) {
             val dex = loadDex(session, dn)
             if (dex.classes.none { it.type == targetType }) continue
             var injected = false
+            var matchedNoImpl = false
             val rewriter = DexRewriter(object : RewriterModule() {
                 override fun getMethodRewriter(rewriters: Rewriters): Rewriter<Method> = object : MethodRewriter(rewriters) {
                     override fun rewrite(value: Method): Method {
                         val base = super.rewrite(value)
-                        if (base.definingClass != targetType || base.name != targetMethod) return base
-                        val impl = base.implementation ?: return base
+                        if (base.definingClass != targetType || base.name != matchName) return base
+                        if (matchSig != null) {
+                            val sig = "(${base.parameterTypes.joinToString("")})${base.returnType}"
+                            val sigOk = sig == matchSig || (matchSig.endsWith(")") && sig.startsWith(matchSig))
+                            if (!sigOk) return base
+                        }
+                        val impl = base.implementation
+                        if (impl == null) {
+                            matchedNoImpl = true
+                            return base
+                        }
                         val mutable = MutableMethodImplementation(impl)
-                        val ref: MethodReference = ImmutableMethodReference(hookType, hookMethod, emptyList(), "V")
+                        val ref: MethodReference = ImmutableMethodReference(hookType, cleanHookMethod, emptyList(), "V")
                         mutable.addInstruction(0, BuilderInstruction35c(com.android.tools.smali.dexlib2.Opcode.INVOKE_STATIC, 0, 0, 0, 0, 0, 0, ref))
                         injected = true
                         return object : Method by base {
@@ -444,22 +473,29 @@ object DexSmaliEngine {
                 }
             })
             val rewritten = rewriter.dexFileRewriter.rewrite(dex)
-            require(injected) { "Method $targetType->$targetMethod not found or has no implementation" }
 
             val tmpOut = File(session.workDir, "dex_hook_${System.currentTimeMillis()}.dex")
             try {
+                // DexRewriter is lazy; MethodRewriter.rewrite only executes when DexPool writes/consumes it
                 DexPool.writeTo(FileDataStore(tmpOut), rewritten)
+                require(injected) {
+                    if (matchedNoImpl) {
+                        "Method $targetType->$rawTarget in $dn is abstract/native (no Dalvik implementation)"
+                    } else {
+                        "Method $targetType->$rawTarget not found in $dn"
+                    }
+                }
                 val bytes = tmpOut.readBytes()
                 session.stageBytes(dn, bytes)
                 return JSONObject()
                     .put("dex", dn)
-                    .put("target", "$targetType->$targetMethod")
-                    .put("hook", "$hookType->$hookMethod()V")
+                    .put("target", "$targetType->$rawTarget")
+                    .put("hook", "$hookType->$cleanHookMethod()V")
                     .put("dexSizeBytes", bytes.size)
             } finally {
                 tmpOut.delete()
             }
         }
-        throw IllegalArgumentException("Target class not found: $targetType")
+        throw IllegalArgumentException("Target class not found across ${dexes.size} DEX file(s): $targetType")
     }
 }

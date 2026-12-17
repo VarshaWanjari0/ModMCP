@@ -81,16 +81,29 @@ object ZipAligner {
                 val sos = parsed.filter { it.name.endsWith(".so") }
                 sos.isNotEmpty() && sos.all { it.method == ZipEntry.STORED }
             }
-            rebuildFastRawCopy(
-                sourceApk, output, parsed, replacements, additions,
-                byteReplacements, removals, workers, resolvedStoreSo, storeResourcesArsc, onProgress
-            )
+            val fastOk = runCatching {
+                rebuildFastRawCopy(
+                    sourceApk, output, parsed, replacements, additions,
+                    byteReplacements, removals, workers, resolvedStoreSo, storeResourcesArsc, onProgress
+                )
+                verifyRebuiltApk(output, parsed, replacements, additions, byteReplacements, removals)
+            }.getOrDefault(false)
+            if (!fastOk) {
+                output.delete()
+                rebuildStandardFallback(
+                    sourceApk, output, replacements, additions, byteReplacements, removals,
+                    resolvedStoreSo, storeResourcesArsc, onProgress
+                )
+            }
         } else {
             val resolvedStoreSo = storeNativeLibs ?: false
             rebuildStandardFallback(
                 sourceApk, output, replacements, additions, byteReplacements, removals,
                 resolvedStoreSo, storeResourcesArsc, onProgress
             )
+        }
+        require(output.exists() && output.length() > 22) {
+            "ZipAligner produced empty output APK: ${output.name}"
         }
     }
 
@@ -364,7 +377,21 @@ object ZipAligner {
             val totalEntries = eBuf.getShort(10).toInt() and 0xFFFF
             val cdSize = eBuf.getInt(12).toLong() and 0xFFFFFFFFL
             val cdOffset = eBuf.getInt(16).toLong() and 0xFFFFFFFFL
-            if (totalEntries == 0xFFFF || cdSize == 0xFFFFFFFFL || cdOffset == 0xFFFFFFFFL) return@runCatching null
+            val eocdAbsOffset = len - searchSize + eocdOff
+            if (totalEntries <= 0 || totalEntries == 0xFFFF || cdSize < 46L ||
+                cdSize == 0xFFFFFFFFL || cdOffset < 0L || cdOffset == 0xFFFFFFFFL ||
+                cdSize > Int.MAX_VALUE || cdOffset + cdSize > eocdAbsOffset
+            ) {
+                return@runCatching null
+            }
+
+            // Reject ZIP64 EOCD locator just before EOCD
+            if (eocdOff >= 20 &&
+                tail[eocdOff - 20] == 0x50.toByte() && tail[eocdOff - 19] == 0x4B.toByte() &&
+                tail[eocdOff - 18] == 0x06.toByte() && tail[eocdOff - 17] == 0x07.toByte()
+            ) {
+                return@runCatching null
+            }
 
             val cdBytes = ByteArray(cdSize.toInt())
             raf.seek(cdOffset)
@@ -387,12 +414,33 @@ object ZipAligner {
                 val commentLen = buf.getShort(p + 32).toInt() and 0xFFFF
                 val extAttr = buf.getInt(p + 38).toLong() and 0xFFFFFFFFL
                 val lfhOffset = buf.getInt(p + 42).toLong() and 0xFFFFFFFFL
-                if (compSize == 0xFFFFFFFFL || size == 0xFFFFFFFFL || lfhOffset == 0xFFFFFFFFL) return@runCatching null
+                if (nameLen <= 0 || compSize == 0xFFFFFFFFL || size == 0xFFFFFFFFL ||
+                    lfhOffset == 0xFFFFFFFFL || lfhOffset < 0L || lfhOffset >= cdOffset ||
+                    p + 46 + nameLen + extraLen + commentLen > cdBytes.size
+                ) {
+                    return@runCatching null
+                }
 
                 val nameBytes = cdBytes.copyOfRange(p + 46, p + 46 + nameLen)
                 entries += CdEntry(String(nameBytes, Charsets.UTF_8), nameBytes, flags, method, dosTime, dosDate, crc, compSize, size, extAttr, lfhOffset)
                 p += 46 + nameLen + extraLen + commentLen
             }
+            if (entries.isEmpty() || entries.size != totalEntries || p != cdBytes.size) {
+                return@runCatching null
+            }
+
+            // Cross-check against standard java.util.zip.ZipFile so partial/corrupted CDs always trigger fallback
+            val zfCount = ZipFile(file).use { zf ->
+                var c = 0
+                val en = zf.entries()
+                while (en.hasMoreElements()) {
+                    en.nextElement()
+                    c++
+                }
+                c
+            }
+            if (zfCount <= 0 || entries.size != zfCount) return@runCatching null
+
             entries
         }
     }.getOrNull()
@@ -462,6 +510,37 @@ object ZipAligner {
         return crc.value to total
     }
 
+    private fun verifyRebuiltApk(
+        output: File,
+        sourceEntries: List<CdEntry>,
+        replacements: Map<String, File>,
+        additions: Map<String, File>,
+        byteReplacements: Map<String, ByteArray>,
+        removals: Set<String>
+    ): Boolean {
+        if (!output.exists() || output.length() <= 22L) return false
+        val expectedNames = HashSet<String>(sourceEntries.size + additions.size)
+        for (e in sourceEntries) {
+            if (!isOldSignatureEntry(e.name) && e.name !in removals && !e.name.endsWith("/")) {
+                expectedNames += e.name
+            }
+        }
+        replacements.keys.filter { it !in removals }.forEach { expectedNames += it }
+        additions.keys.filter { it !in removals }.forEach { expectedNames += it }
+        byteReplacements.keys.filter { it !in removals }.forEach { expectedNames += it }
+
+        return ZipFile(output).use { zf ->
+            val actualNames = HashSet<String>(expectedNames.size)
+            val en = zf.entries()
+            while (en.hasMoreElements()) {
+                val ze = en.nextElement()
+                if (!ze.isDirectory) actualNames += ze.name
+            }
+            val manifestExpected = "AndroidManifest.xml" in expectedNames
+            actualNames.size >= expectedNames.size && (!manifestExpected || "AndroidManifest.xml" in actualNames)
+        }
+    }
+
     private fun rebuildStandardFallback(
         sourceApk: File, output: File, replacements: Map<String, File>, additions: Map<String, File>,
         byteReplacements: Map<String, ByteArray>, removals: Set<String>, storeNativeLibs: Boolean,
@@ -471,7 +550,7 @@ object ZipAligner {
             putAll(additions); putAll(replacements)
         }
         ZipFile(sourceApk).use { zf ->
-            val kept = zf.entries().toList().filter { !isOldSignatureEntry(it.name) && it.name !in removals }
+            val kept = zf.entries().toList().filter { !it.isDirectory && !isOldSignatureEntry(it.name) && it.name !in removals }
             val existing = kept.mapTo(HashSet()) { it.name }
             val newFiles = fileOverrides.filterKeys { it !in existing && it !in removals }
             val newBytes = byteReplacements.filterKeys { it !in existing && it !in removals }

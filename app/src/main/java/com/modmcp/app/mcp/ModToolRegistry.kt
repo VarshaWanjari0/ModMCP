@@ -1129,17 +1129,27 @@ object ModToolRegistry {
         ) { ctx, args ->
             val s = ModSessionManager.resolveSession(args.optStrOrNull("sessionId"))
             val r2 = getOrOpenR2(ctx, s, args.str("soPath"))
+            val target = args.str("target").trim()
             if (args.optBoolean("runAutoAnalysis", true)) {
                 val count = r2.cmd("aflc").trim().toIntOrNull() ?: 0
                 if (count == 0) r2.cmd("aa")
             }
-            val target = args.str("target").trim()
+            val fnInfo = r2.cmd("afij @ $target").trim()
+            if (fnInfo.isEmpty() || fnInfo == "[]") {
+                r2.cmd("af @ $target")
+            }
             val cCode = r2.cmd("pdg @ $target")
-            val asmCode = r2.cmd("pdf @ $target")
+            var asmCode = r2.cmd("pdf @ $target")
+            var fallbackLinear = false
+            if (asmCode.isBlank()) {
+                asmCode = r2.cmd("pd 40 @ $target")
+                fallbackLinear = asmCode.isNotBlank()
+            }
             JSONObject()
                 .put("target", target)
                 .put("pseudoC", cCode)
                 .put("disasm", asmCode)
+                .put("fallbackLinearDisasm", fallbackLinear)
         },
         ToolDef(
             name = "r2_cmd",
