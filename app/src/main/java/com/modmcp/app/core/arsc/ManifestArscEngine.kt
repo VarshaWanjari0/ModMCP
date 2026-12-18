@@ -14,6 +14,7 @@ import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.ByteArrayInputStream
 import java.io.StringReader
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Full AndroidManifest.xml, binary XML (res/layout, res/xml, etc.), and resources.arsc editor
@@ -21,7 +22,17 @@ import java.io.StringReader
  */
 object ManifestArscEngine {
 
-    private fun loadTableBlock(session: Session, fallbackPkgName: String? = null): Pair<TableBlock, Boolean> {
+    private data class CachedTable(val stamp: Long, val table: TableBlock, val hasArsc: Boolean)
+
+    private val frameworkTable: TableBlock? by lazy {
+        runCatching {
+            (AndroidFrameworks.getBestMatch(34) ?: AndroidFrameworks.getLatest())?.tableBlock
+        }.getOrNull()
+    }
+
+    private val tableCache = ConcurrentHashMap<String, CachedTable>()
+
+    private fun loadTableBlockFresh(session: Session, fallbackPkgName: String? = null): Pair<TableBlock, Boolean> {
         val hasArsc = session.hasEntry("resources.arsc")
         val table = if (hasArsc) {
             val bytes = session.readEffectiveBytes("resources.arsc")
@@ -31,11 +42,21 @@ object ManifestArscEngine {
                 getOrCreatePackage(0x7f, fallbackPkgName ?: "com.modmcp.placeholder")
             }
         }
-        runCatching {
-            val fw = AndroidFrameworks.getBestMatch(34) ?: AndroidFrameworks.getLatest()
-            if (fw != null) table.addFramework(fw.tableBlock)
-        }
+        frameworkTable?.let { runCatching { table.addFramework(it) } }
         return table to hasArsc
+    }
+
+    private fun loadTableBlock(session: Session, fallbackPkgName: String? = null): Pair<TableBlock, Boolean> {
+        if (fallbackPkgName != null) return loadTableBlockFresh(session, fallbackPkgName)
+        val stamp = session.arscStamp.get()
+        val cached = tableCache[session.id]
+        if (cached != null && cached.stamp == stamp) {
+            return cached.table to cached.hasArsc
+        }
+        val (fresh, hasArsc) = loadTableBlockFresh(session, null)
+        if (tableCache.size > 6) tableCache.clear()
+        tableCache[session.id] = CachedTable(stamp, fresh, hasArsc)
+        return fresh to hasArsc
     }
 
     private fun loadManifestBlock(session: Session, pkg: PackageBlock?): AndroidManifestBlock {
@@ -301,7 +322,7 @@ object ManifestArscEngine {
         valueKind: String = "auto",
         qualifier: String = ""
     ): JSONObject {
-        val (table, hasArsc) = loadTableBlock(session)
+        val (table, hasArsc) = loadTableBlockFresh(session)
         if (!hasArsc) throw IllegalStateException("APK does not contain resources.arsc")
         val pkg = table.pickOne(0x7f) ?: table.pickOne()
             ?: throw IllegalStateException("No PackageBlock in resources.arsc")
@@ -333,7 +354,34 @@ object ManifestArscEngine {
         table.refreshFull()
         val rebuilt = table.bytes
         session.stageBytes("resources.arsc", rebuilt)
+        tableCache.remove(session.id)
         return entryToJson(pkg, entry, qualifier).put("arscSizeBytes", rebuilt.size)
+    }
+
+    fun resolveResourceId(session: Session, query: String): JSONObject {
+        val (table, hasArsc) = loadTableBlock(session)
+        if (!hasArsc) throw IllegalStateException("APK does not contain resources.arsc")
+        val q = query.trim()
+        require(q.isNotEmpty()) { "query cannot be blank" }
+
+        val hexId = when {
+            q.startsWith("0x", ignoreCase = true) -> q.removePrefix("0x").removePrefix("0X").toLongOrNull(16)?.toInt()
+            q.all { it.isDigit() } -> q.toLongOrNull()?.toInt()
+            else -> null
+        }
+
+        if (hexId != null) {
+            return getResource(session, null, null, "0x" + Integer.toHexString(hexId))
+                .put("query", q)
+                .put("resolvedBy", "resource_id")
+        }
+
+        val norm = q.removePrefix("@")
+        val slash = norm.indexOf('/')
+        val (tName, eName) = if (slash > 0) norm.substring(0, slash) to norm.substring(slash + 1) else null to norm
+        return getResource(session, tName, eName, null)
+            .put("query", q)
+            .put("resolvedBy", "type_name")
     }
 
     private fun entryToJson(pkg: PackageBlock, entry: Entry, qualifier: String): JSONObject {

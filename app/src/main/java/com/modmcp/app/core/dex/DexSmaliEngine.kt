@@ -2,10 +2,13 @@ package com.modmcp.app.core.dex
 
 import com.android.tools.smali.baksmali.Baksmali
 import com.android.tools.smali.baksmali.BaksmaliOptions
+import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.DexFileFactory
+import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.Opcodes
 import com.android.tools.smali.dexlib2.builder.MutableMethodImplementation
 import com.android.tools.smali.dexlib2.builder.instruction.BuilderInstruction35c
+import com.android.tools.smali.dexlib2.dexbacked.DexBackedDexFile
 import com.android.tools.smali.dexlib2.iface.ClassDef
 import com.android.tools.smali.dexlib2.iface.DexFile
 import com.android.tools.smali.dexlib2.iface.Method
@@ -17,7 +20,17 @@ import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.StringReference
 import com.android.tools.smali.dexlib2.immutable.ImmutableDexFile
+import com.android.tools.smali.dexlib2.immutable.ImmutableMethodImplementation
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction10x
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction11n
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction11x
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21c
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction21s
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction31i
+import com.android.tools.smali.dexlib2.immutable.instruction.ImmutableInstruction51l
 import com.android.tools.smali.dexlib2.immutable.reference.ImmutableMethodReference
+import com.android.tools.smali.dexlib2.immutable.reference.ImmutableStringReference
 import com.android.tools.smali.dexlib2.rewriter.DexRewriter
 import com.android.tools.smali.dexlib2.rewriter.MethodRewriter
 import com.android.tools.smali.dexlib2.rewriter.Rewriter
@@ -27,15 +40,28 @@ import com.android.tools.smali.dexlib2.writer.io.FileDataStore
 import com.android.tools.smali.dexlib2.writer.pool.DexPool
 import com.android.tools.smali.smali.Smali
 import com.android.tools.smali.smali.SmaliOptions
+import com.modmcp.app.core.perf.PerfConfig
 import com.modmcp.app.core.session.ModSessionManager.Session
+import jadx.api.JadxArgs
+import jadx.api.JadxDecompiler
+import jadx.api.impl.NoOpCodeCache
+import jadx.api.impl.SimpleCodeWriter
+import jadx.api.security.JadxSecurityFlag
+import jadx.api.security.impl.JadxSecurity
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.function.Function
 
 /**
- * Full DEX / Smali engine powered by smali + baksmali + dexlib2 3.0.10.
+ * High-speed DEX / Smali / JADX engine powered by smali-dexlib2 3.0.10 + JADX 1.5.1.
  */
 object DexSmaliEngine {
+
+    private data class CachedDex(val stamp: Long, val byteLen: Int, val dex: DexFile)
+    private val dexCache = ConcurrentHashMap<String, CachedDex>()
+    private val URL_REGEX = Regex("""https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+""")
 
     private fun opcodes(): Opcodes = Opcodes.forApi(33)
 
@@ -46,31 +72,36 @@ object DexSmaliEngine {
                 if (it == "classes.dex") 1 else it.removePrefix("classes").removeSuffix(".dex").toIntOrNull() ?: 999
             })
 
-    private fun loadDex(session: Session, dexName: String): DexFile {
-        val f = File(session.workDir, "_tmp_read_$dexName").apply {
-            parentFile?.mkdirs()
-            writeBytes(session.readEffectiveBytes(dexName))
+    private fun loadDexWithSize(session: Session, dexName: String): Pair<DexFile, Int> {
+        val stamp = session.entryStamp(dexName)
+        val key = "${session.id}::$dexName"
+        dexCache[key]?.let { c ->
+            if (c.stamp == stamp) return c.dex to c.byteLen
         }
-        return try {
-            DexFileFactory.loadDexFile(f, opcodes())
-        } finally {
-            f.delete()
+        val bytes = session.readEffectiveBytes(dexName)
+        val parsed: DexFile = runCatching { DexBackedDexFile(opcodes(), bytes) }.getOrElse {
+            val f = File(session.workDir, "_tmp_read_$dexName").apply {
+                parentFile?.mkdirs(); writeBytes(bytes)
+            }
+            try { DexFileFactory.loadDexFile(f, opcodes()) } finally { f.delete() }
         }
+        if (dexCache.size > 16) dexCache.clear()
+        dexCache[key] = CachedDex(stamp, bytes.size, parsed)
+        return parsed to bytes.size
     }
 
+    private fun loadDex(session: Session, dexName: String): DexFile = loadDexWithSize(session, dexName).first
+
     fun listDexFiles(session: Session): JSONArray {
-        val out = JSONArray()
-        for (name in listDexNames(session)) {
-            val bytes = session.readEffectiveBytes(name)
-            val dex = loadDex(session, name)
-            out.put(
-                JSONObject()
-                    .put("name", name)
-                    .put("sizeBytes", bytes.size)
-                    .put("classCount", dex.classes.size)
-            )
+        val names = listDexNames(session)
+        val rows = PerfConfig.mapParallel(names, PerfConfig.ioWorkerCount()) { name ->
+            val (dex, sz) = loadDexWithSize(session, name)
+            JSONObject()
+                .put("name", name)
+                .put("sizeBytes", sz)
+                .put("classCount", dex.classes.size)
         }
-        return out
+        return JSONArray().apply { rows.forEach { put(it) } }
     }
 
     fun listClasses(
@@ -123,21 +154,20 @@ object DexSmaliEngine {
         val q = query.lowercase()
         val sc = scope.lowercase().trim()
         val maxHits = limit.coerceIn(1, 500)
-        val hits = JSONArray()
 
-        for (dn in dexes) {
-            if (hits.length() >= maxHits) break
+        val perDexHits = PerfConfig.mapParallel(dexes, PerfConfig.ioWorkerCount()) { dn ->
+            val dexHits = mutableListOf<JSONObject>()
             val dex = loadDex(session, dn)
             for (cls in dex.classes) {
-                if (hits.length() >= maxHits) break
+                if (dexHits.size >= maxHits) break
                 if ((sc == "all" || sc == "classes") && cls.type.lowercase().contains(q)) {
-                    hits.put(JSONObject().put("kind", "class").put("dex", dn).put("class", cls.type))
+                    dexHits.add(JSONObject().put("kind", "class").put("dex", dn).put("class", cls.type))
                 }
                 if (sc == "all" || sc == "fields") {
                     for (f in cls.fields) {
-                        if (hits.length() >= maxHits) break
+                        if (dexHits.size >= maxHits) break
                         if (f.name.lowercase().contains(q) || f.type.lowercase().contains(q)) {
-                            hits.put(
+                            dexHits.add(
                                 JSONObject().put("kind", "field").put("dex", dn)
                                     .put("class", cls.type).put("name", f.name).put("type", f.type)
                             )
@@ -146,9 +176,9 @@ object DexSmaliEngine {
                 }
                 if (sc == "all" || sc == "methods" || sc == "strings") {
                     for (m in cls.methods) {
-                        if (hits.length() >= maxHits) break
+                        if (dexHits.size >= maxHits) break
                         if ((sc == "all" || sc == "methods") && m.name.lowercase().contains(q)) {
-                            hits.put(
+                            dexHits.add(
                                 JSONObject().put("kind", "method").put("dex", dn)
                                     .put("class", cls.type).put("method", "${m.name}(${m.parameterTypes.joinToString("")})${m.returnType}")
                             )
@@ -156,14 +186,14 @@ object DexSmaliEngine {
                         if (sc == "all" || sc == "strings") {
                             val impl = m.implementation ?: continue
                             for (insn in impl.instructions) {
-                                if (hits.length() >= maxHits) break
+                                if (dexHits.size >= maxHits) break
                                 val str = when (insn) {
                                     is Instruction21c -> (insn.reference as? StringReference)?.string
                                     is Instruction31c -> (insn.reference as? StringReference)?.string
                                     else -> null
                                 }
                                 if (str != null && str.lowercase().contains(q)) {
-                                    hits.put(
+                                    dexHits.add(
                                         JSONObject().put("kind", "string").put("dex", dn)
                                             .put("class", cls.type).put("method", m.name)
                                             .put("string", if (str.length > 300) str.take(300) + "..." else str)
@@ -173,6 +203,14 @@ object DexSmaliEngine {
                         }
                     }
                 }
+            }
+            dexHits
+        }
+        val hits = JSONArray()
+        for (list in perDexHits) {
+            for (h in list) {
+                if (hits.length() >= maxHits) break
+                hits.put(h)
             }
         }
         return JSONObject().put("query", query).put("scope", sc).put("hits", hits)
@@ -262,26 +300,25 @@ object DexSmaliEngine {
         val q = target.lowercase()
         val k = kind.lowercase().trim()
         val maxHits = limit.coerceIn(1, 500)
-        val hits = JSONArray()
 
-        for (dn in dexes) {
-            if (hits.length() >= maxHits) break
+        val perDexHits = PerfConfig.mapParallel(dexes, PerfConfig.ioWorkerCount()) { dn ->
+            val dexHits = mutableListOf<JSONObject>()
             val dex = loadDex(session, dn)
             for (cls in dex.classes) {
-                if (hits.length() >= maxHits) break
+                if (dexHits.size >= maxHits) break
                 for (m in cls.methods) {
-                    if (hits.length() >= maxHits) break
+                    if (dexHits.size >= maxHits) break
                     val impl = m.implementation ?: continue
                     var idx = 0
                     for (insn in impl.instructions) {
-                        if (hits.length() >= maxHits) break
+                        if (dexHits.size >= maxHits) break
                         if (insn is ReferenceInstruction) {
                             val ref = insn.reference
                             when {
                                 (k == "all" || k == "method" || k == "methods") && ref is MethodReference -> {
                                     val sig = "${ref.definingClass}->${ref.name}(${ref.parameterTypes.joinToString("")})${ref.returnType}"
                                     if (sig.lowercase().contains(q)) {
-                                        hits.put(
+                                        dexHits.add(
                                             JSONObject()
                                                 .put("kind", "method_call")
                                                 .put("dex", dn)
@@ -296,7 +333,7 @@ object DexSmaliEngine {
                                 (k == "all" || k == "field" || k == "fields") && ref is FieldReference -> {
                                     val sig = "${ref.definingClass}->${ref.name}:${ref.type}"
                                     if (sig.lowercase().contains(q)) {
-                                        hits.put(
+                                        dexHits.add(
                                             JSONObject()
                                                 .put("kind", "field_access")
                                                 .put("dex", dn)
@@ -313,6 +350,14 @@ object DexSmaliEngine {
                         idx++
                     }
                 }
+            }
+            dexHits
+        }
+        val hits = JSONArray()
+        for (list in perDexHits) {
+            for (h in list) {
+                if (hits.length() >= maxHits) break
+                hits.put(h)
             }
         }
         return JSONObject().put("target", target).put("kind", k).put("count", hits.length()).put("xrefs", hits)
@@ -497,5 +542,303 @@ object DexSmaliEngine {
             }
         }
         throw IllegalArgumentException("Target class not found across ${dexes.size} DEX file(s): $targetType")
+    }
+
+    /**
+     * Low-RAM JADX decompilation strictly isolated to 1-4 classes packed into a mini temporary DEX.
+     */
+    fun decompileJava(session: Session, classNames: List<String>, dexName: String? = null): JSONObject {
+        val targets = classNames.map { normalizeClassDesc(it) }.distinct()
+        require(targets.isNotEmpty()) { "Provide at least 1 class name" }
+        require(targets.size <= 4) { "To avoid mobile OOM, decompile at most 4 classes per call (got ${targets.size})" }
+
+        val targetSet = targets.toSet()
+        val found = LinkedHashMap<String, Pair<String, ClassDef>>()
+        var usedOpcodes = opcodes()
+        val dexes = prioritizedDexList(session, dexName)
+
+        for (dn in dexes) {
+            val dex = loadDex(session, dn)
+            for (cls in dex.classes) {
+                if (cls.type in targetSet && cls.type !in found) {
+                    found[cls.type] = dn to cls
+                    usedOpcodes = dex.opcodes
+                    if (found.size == targetSet.size) break
+                }
+            }
+            if (found.size == targetSet.size) break
+        }
+        require(found.isNotEmpty()) { "None of the requested classes found: ${targets.joinToString()}" }
+
+        val miniDex = File(session.workDir, "jadx_mini_${System.currentTimeMillis()}.dex")
+        try {
+            val pool = DexPool(usedOpcodes)
+            found.values.forEach { (_, cls) -> pool.internClass(cls) }
+            pool.writeTo(FileDataStore(miniDex))
+
+            val args = JadxArgs().apply {
+                inputFiles = listOf(miniDex)
+                threadsCount = 1
+                codeCache = NoOpCodeCache.INSTANCE
+                codeWriterProvider = Function { a -> SimpleCodeWriter(a) }
+                isLoadJadxClsSetFile = false
+                isShowInconsistentCode = true
+                val secFlags = JadxSecurityFlag.all()
+                secFlags.remove(JadxSecurityFlag.SECURE_XML_PARSER)
+                security = JadxSecurity(secFlags)
+            }
+
+            val classesOut = JSONArray()
+            JadxDecompiler(args).use { jadx ->
+                jadx.load()
+                for (jCls in jadx.classes) {
+                    val desc = "L${jCls.fullName.replace('.', '/')};"
+                    val dexSrc = found[desc]?.first ?: ""
+                    classesOut.put(
+                        JSONObject()
+                            .put("class", desc)
+                            .put("dex", dexSrc)
+                            .put("java", jCls.code)
+                    )
+                }
+            }
+
+            val missing = targets.filter { it !in found }
+            return JSONObject()
+                .put("count", classesOut.length())
+                .put("classes", classesOut)
+                .put("missing", JSONArray(missing))
+        } finally {
+            miniDex.delete()
+        }
+    }
+
+    fun listClassMembers(session: Session, className: String, dexName: String? = null): JSONObject {
+        val targetType = normalizeClassDesc(className)
+        val dexes = prioritizedDexList(session, dexName)
+        for (dn in dexes) {
+            val dex = loadDex(session, dn)
+            val cls = dex.classes.firstOrNull { it.type == targetType } ?: continue
+            val fields = JSONArray()
+            for (f in cls.fields) {
+                fields.put(
+                    JSONObject()
+                        .put("name", f.name)
+                        .put("type", f.type)
+                        .put("flags", AccessFlags.formatAccessFlagsForField(f.accessFlags))
+                )
+            }
+            val methods = JSONArray()
+            for (m in cls.methods) {
+                val insnCount = m.implementation?.instructions?.count() ?: 0
+                val sig = "${m.name}(${m.parameterTypes.joinToString("")})${m.returnType}"
+                methods.put(
+                    JSONObject()
+                        .put("name", m.name)
+                        .put("signature", sig)
+                        .put("flags", AccessFlags.formatAccessFlagsForMethod(m.accessFlags))
+                        .put("registers", m.implementation?.registerCount ?: 0)
+                        .put("instructionCount", insnCount)
+                )
+            }
+            return JSONObject()
+                .put("dex", dn)
+                .put("class", cls.type)
+                .put("superclass", cls.superclass ?: "")
+                .put("interfaces", JSONArray(cls.interfaces))
+                .put("fields", fields)
+                .put("methods", methods)
+        }
+        throw IllegalArgumentException("Class not found: $targetType")
+    }
+
+    private fun paramRegisterWords(m: Method): Int {
+        var words = if (AccessFlags.STATIC.isSet(m.accessFlags)) 0 else 1
+        for (p in m.parameterTypes) {
+            words += if (p == "J" || p == "D") 2 else 1
+        }
+        return words
+    }
+
+    fun patchMethodReturn(
+        session: Session,
+        targetClass: String,
+        targetMethod: String,
+        returnKind: String,
+        value: String = "",
+        dexName: String? = null
+    ): JSONObject {
+        val targetType = normalizeClassDesc(targetClass)
+        val rawTarget = targetMethod.trim()
+        val parenIdx = rawTarget.indexOf('(')
+        val matchName = if (parenIdx >= 0) rawTarget.substring(0, parenIdx) else rawTarget
+        val matchSig = if (parenIdx >= 0) rawTarget.substring(parenIdx) else null
+        val kind = returnKind.trim().lowercase()
+        val dexes = prioritizedDexList(session, dexName)
+
+        for (dn in dexes) {
+            val dex = loadDex(session, dn)
+            if (dex.classes.none { it.type == targetType }) continue
+            var patched = 0
+            var matchedNoImpl = false
+            val rewriter = DexRewriter(object : RewriterModule() {
+                override fun getMethodRewriter(rewriters: Rewriters): Rewriter<Method> = object : MethodRewriter(rewriters) {
+                    override fun rewrite(mVal: Method): Method {
+                        val base = super.rewrite(mVal)
+                        if (base.definingClass != targetType || base.name != matchName) return base
+                        if (matchSig != null) {
+                            val sig = "(${base.parameterTypes.joinToString("")})${base.returnType}"
+                            val ok = sig == matchSig || (matchSig.endsWith(")") && sig.startsWith(matchSig))
+                            if (!ok) return base
+                        }
+                        if (base.implementation == null) {
+                            matchedNoImpl = true
+                            return base
+                        }
+                        val pWords = paramRegisterWords(base)
+                        val insns = ArrayList<ImmutableInstruction>(3)
+                        val regs: Int
+                        when (kind) {
+                            "void" -> {
+                                regs = maxOf(0, pWords)
+                                insns += ImmutableInstruction10x(Opcode.RETURN_VOID)
+                            }
+                            "bool", "boolean" -> {
+                                val bv = if (value.trim().lowercase() in setOf("true", "1", "yes")) 1 else 0
+                                regs = pWords + 1
+                                insns += ImmutableInstruction11n(Opcode.CONST_4, 0, bv)
+                                insns += ImmutableInstruction11x(Opcode.RETURN, 0)
+                            }
+                            "int", "integer", "byte", "short", "char" -> {
+                                val iv = value.trim().toInt()
+                                regs = pWords + 1
+                                when {
+                                    iv in -8..7 -> insns += ImmutableInstruction11n(Opcode.CONST_4, 0, iv)
+                                    iv in -32768..32767 -> insns += ImmutableInstruction21s(Opcode.CONST_16, 0, iv)
+                                    else -> insns += ImmutableInstruction31i(Opcode.CONST, 0, iv)
+                                }
+                                insns += ImmutableInstruction11x(Opcode.RETURN, 0)
+                            }
+                            "long" -> {
+                                val lv = value.trim().toLong()
+                                regs = pWords + 2
+                                insns += ImmutableInstruction51l(Opcode.CONST_WIDE, 0, lv)
+                                insns += ImmutableInstruction11x(Opcode.RETURN_WIDE, 0)
+                            }
+                            "null" -> {
+                                regs = pWords + 1
+                                insns += ImmutableInstruction11n(Opcode.CONST_4, 0, 0)
+                                insns += ImmutableInstruction11x(Opcode.RETURN_OBJECT, 0)
+                            }
+                            "string", "str" -> {
+                                regs = pWords + 1
+                                insns += ImmutableInstruction21c(Opcode.CONST_STRING, 0, ImmutableStringReference(value))
+                                insns += ImmutableInstruction11x(Opcode.RETURN_OBJECT, 0)
+                            }
+                            else -> throw IllegalArgumentException("Unsupported returnKind: $kind (use void|bool|int|long|null|string)")
+                        }
+                        val newImpl = ImmutableMethodImplementation(regs, insns, emptyList(), emptyList())
+                        patched++
+                        return object : Method by base {
+                            override fun getImplementation(): MethodImplementation = newImpl
+                        }
+                    }
+                }
+            })
+            val rewritten = rewriter.dexFileRewriter.rewrite(dex)
+            val tmpOut = File(session.workDir, "dex_ret_${System.currentTimeMillis()}.dex")
+            try {
+                DexPool.writeTo(FileDataStore(tmpOut), rewritten)
+                require(patched > 0) {
+                    if (matchedNoImpl) "Method $targetType->$rawTarget in $dn is abstract/native (no implementation)"
+                    else "Method $targetType->$rawTarget not found in $dn"
+                }
+                val bytes = tmpOut.readBytes()
+                session.stageBytes(dn, bytes)
+                return JSONObject()
+                    .put("dex", dn)
+                    .put("class", targetType)
+                    .put("method", rawTarget)
+                    .put("returnKind", kind)
+                    .put("value", value)
+                    .put("patchedCount", patched)
+                    .put("dexSizeBytes", bytes.size)
+            } finally {
+                tmpOut.delete()
+            }
+        }
+        throw IllegalArgumentException("Target class not found across ${dexes.size} DEX file(s): $targetType")
+    }
+
+    fun quickAuditDex(session: Session): JSONObject {
+        val dexes = listDexNames(session)
+        val urls = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
+        val billingHits = java.util.Collections.synchronizedList(ArrayList<String>())
+        val integrityHits = java.util.Collections.synchronizedList(ArrayList<String>())
+        val jniMethods = java.util.Collections.synchronizedList(ArrayList<String>())
+        val loadedLibs = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
+        val frameworks = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
+
+        PerfConfig.mapParallel(dexes, PerfConfig.ioWorkerCount()) { dn ->
+            val dex = loadDex(session, dn)
+            for (cls in dex.classes) {
+                val t = cls.type
+                when {
+                    t.startsWith("Lcom/unity3d/") -> frameworks.add("Unity")
+                    t.startsWith("Lio/flutter/") -> frameworks.add("Flutter")
+                    t.startsWith("Lcom/facebook/react/") -> frameworks.add("ReactNative")
+                    t.startsWith("Lcom/epicgames/unreal/") -> frameworks.add("UnrealEngine")
+                    t.startsWith("Lcom/pairip/") -> frameworks.add("GooglePairIP")
+                }
+                if (t.contains("Billing", true) || t.contains("InAppBilling", true) || t.contains("LicenseCheck", true)) {
+                    if (billingHits.size < 40) billingHits.add("$dn: $t")
+                }
+                for (m in cls.methods) {
+                    if (AccessFlags.NATIVE.isSet(m.accessFlags) && jniMethods.size < 80) {
+                        jniMethods.add("$dn: $t->${m.name}(${m.parameterTypes.joinToString("")})${m.returnType}")
+                    }
+                    val impl = m.implementation ?: continue
+                    var prevStr: String? = null
+                    for (insn in impl.instructions) {
+                        if (insn is Instruction21c || insn is Instruction31c) {
+                            val str = ((insn as? ReferenceInstruction)?.reference as? StringReference)?.string
+                            if (str != null) {
+                                prevStr = str
+                                if (urls.size < 50 && (str.startsWith("http://") || str.startsWith("https://"))) {
+                                    URL_REGEX.find(str)?.value?.let { urls.add(it.take(180)) }
+                                }
+                            }
+                        } else if (insn is ReferenceInstruction) {
+                            val mr = insn.reference as? MethodReference ?: continue
+                            val mSig = "${mr.definingClass}->${mr.name}"
+                            if (mSig == "Ljava/lang/System;->loadLibrary" && prevStr != null && loadedLibs.size < 40) {
+                                loadedLibs.add(prevStr)
+                            }
+                            if ((mSig.contains("getPackageInfo") || mSig.contains("GET_SIGNATURES") ||
+                                        mSig.contains("SigningInfo") || mSig.contains("isDebuggerConnected")) &&
+                                integrityHits.size < 40
+                            ) {
+                                integrityHits.add("$dn: $t->${m.name} calls $mSig")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val entries = session.listAllEntryNames()
+        if (entries.any { it.endsWith("libil2cpp.so") }) frameworks.add("Unity-IL2CPP")
+        if (entries.any { it.endsWith("libUE4.so") || it.endsWith("libUnreal.so") }) frameworks.add("Unreal-Native")
+        if (entries.any { it.endsWith("libflutter.so") }) frameworks.add("Flutter-Dart")
+        if (entries.any { it.contains("pairip", true) }) frameworks.add("GooglePairIP")
+
+        return JSONObject()
+            .put("dexCount", dexes.size)
+            .put("frameworksAndProtections", JSONArray(frameworks.sorted()))
+            .put("loadedNativeLibraries", JSONArray(loadedLibs.sorted()))
+            .put("urlsSample", JSONArray(urls.toList().sorted()))
+            .put("billingAndLicenseClasses", JSONArray(billingHits.sorted()))
+            .put("integrityAndSignatureChecks", JSONArray(integrityHits.sorted()))
+            .put("nativeJniMethods", JSONArray(jniMethods.sorted()))
     }
 }

@@ -11,8 +11,8 @@ android {
         applicationId = "com.modmcp.app"
         minSdk = 29 // Android 10+
         targetSdk = 34
-        versionCode = 102
-        versionName = "1.0.2"
+        versionCode = 110
+        versionName = "1.1.0"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -78,6 +78,14 @@ dependencies {
     implementation("com.android.tools.smali:smali-dexlib2:3.0.10")
     implementation("com.google.guava:guava:31.1-android")
 
-    // Official APK signer (v1 + v2 + v3)
+    // Official APK signer + verifier (v1 + v2 + v3)
     implementation("com.android.tools.build:apksig:7.4.2")
+
+    // Lightweight JADX engine for isolated 1-4 class DEX -> Java decompilation
+    implementation("io.github.skylot:jadx-core:1.5.1")
+    implementation("io.github.skylot:jadx-dex-input:1.5.1") {
+        exclude(group = "com.android.tools.smali")
+        exclude(group = "com.google.guava", module = "guava")
+    }
+    implementation("org.slf4j:slf4j-nop:2.0.16")
 }

@@ -4,6 +4,14 @@
 -keep class com.android.tools.smali.** { *; }
 -keep class com.reandroid.** { *; }
 -keep class com.google.common.collect.** { *; }
+-keep class jadx.** { *; }
+-keep class org.slf4j.** { *; }
+
+-dontwarn jadx.**
+-dontwarn org.slf4j.**
+-dontwarn com.google.gson.**
+-dontwarn org.jetbrains.annotations.**
+-dontwarn kotlin.**
 
 -dontwarn com.android.apksig.**
 -dontwarn com.android.tools.smali.**

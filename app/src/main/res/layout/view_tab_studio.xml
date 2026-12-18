@@ -10,7 +10,7 @@
         android:layout_width="match_parent"
         android:layout_height="40dp"
         android:background="@drawable/bg_input"
-        android:hint="Search 45 modding tools (e.g. smali, xrefs, arsc, pdg, il2cpp, xapk)..."
+        android:hint="Search modding tools (e.g. java, jadx, smali, audit, arsc, pdg, il2cpp)..."
         android:paddingHorizontal="12dp"
         android:singleLine="true"
         android:textColor="@color/text_primary"

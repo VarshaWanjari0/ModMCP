@@ -597,19 +597,28 @@ object Il2CppParser {
     ) {
         fun moduleCount(): Int = modules.size
 
+        private fun vaToOffsetMem(vaddr: Long): Long? {
+            for (l in elfInfo.loads) {
+                if (vaddr >= l.vaddr && vaddr < l.vaddr + l.filesz) {
+                    return l.offset + (vaddr - l.vaddr)
+                }
+            }
+            return null
+        }
+
         fun resolveMethod(imageName: String, ridIdx: Int): Pair<Long, Long>? {
             val mod = modules[imageName] ?: return null
             if (ridIdx < 0 || ridIdx >= mod.methodCount) return null
             val slotVaddr = mod.pointersVaddr + ridIdx.toLong() * 8L
             val ptrVa = readRelocatedPtr(slotVaddr) ?: return null
             if (ptrVa == 0L) return null
-            val fOff = ElfPatcher.vaddrToFileOffset(soFile, ptrVa) ?: return null
+            val fOff = vaToOffsetMem(ptrVa) ?: return null
             return ptrVa to fOff
         }
 
         private fun readRelocatedPtr(vaddr: Long): Long? {
             relocMap[vaddr]?.let { return it }
-            val off = ElfPatcher.vaddrToFileOffset(soFile, vaddr) ?: return null
+            val off = vaToOffsetMem(vaddr) ?: return null
             if (off < 0 || off + 8 > soFile.length()) return null
             RandomAccessFile(soFile, "r").use { raf ->
                 raf.seek(off)

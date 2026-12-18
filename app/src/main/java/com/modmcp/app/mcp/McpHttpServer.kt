@@ -40,6 +40,16 @@ class McpHttpServer(
 
     private val sseClients = ConcurrentHashMap<String, OutputStream>()
 
+    private val cachedToolsListJson: JSONObject by lazy {
+        val list = JSONArray()
+        ModToolRegistry.tools.forEach { list.put(it.toMcpSchemaJson()) }
+        JSONObject().put("tools", list)
+    }
+
+    private val cachedToolsRestBytes: ByteArray by lazy {
+        cachedToolsListJson.toString().toByteArray(Charsets.UTF_8)
+    }
+
     fun start() {
         if (isRunning) return
         val bindAddr = InetAddress.getByName(if (bindAllInterfaces) "0.0.0.0" else "127.0.0.1")
@@ -77,6 +87,7 @@ class McpHttpServer(
         var keepAliveSse = false
         try {
             socket.soTimeout = 30_000
+            socket.tcpNoDelay = true
             val inp = BufferedInputStream(socket.getInputStream(), 16384)
             val out = socket.getOutputStream()
 
@@ -121,9 +132,7 @@ class McpHttpServer(
             }
 
             if (method == "GET" && path == "/tools") {
-                val list = JSONArray()
-                ModToolRegistry.tools.forEach { list.put(it.toMcpSchemaJson()) }
-                writeResponse(out, 200, "application/json", JSONObject().put("tools", list).toString().toByteArray(Charsets.UTF_8))
+                writeResponse(out, 200, "application/json", cachedToolsRestBytes)
                 return
             }
 
@@ -202,13 +211,9 @@ class McpHttpServer(
                 "initialize" -> JSONObject()
                     .put("protocolVersion", "2024-11-05")
                     .put("capabilities", JSONObject().put("tools", JSONObject().put("listChanged", false)))
-                    .put("serverInfo", JSONObject().put("name", "ModMCP").put("version", "1.0.0"))
+                    .put("serverInfo", JSONObject().put("name", "ModMCP").put("version", "1.1.0"))
                 "ping" -> JSONObject()
-                "tools/list" -> {
-                    val list = JSONArray()
-                    ModToolRegistry.tools.forEach { list.put(it.toMcpSchemaJson()) }
-                    JSONObject().put("tools", list)
-                }
+                "tools/list" -> cachedToolsListJson
                 "tools/call" -> {
                     val toolName = params.optString("name")
                     val toolArgs = params.optJSONObject("arguments") ?: JSONObject()

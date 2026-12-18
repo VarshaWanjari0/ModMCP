@@ -169,7 +169,7 @@ object ZipAligner {
                     val tmpDef = File.createTempFile("modmcp_def_", ".tmp", tmpParent)
                     val crc = CRC32()
                     var rawLen = 0L
-                    val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, true)
+                    val deflater = Deflater(5, true)
                     FileInputStream(file).use { fis ->
                         BufferedOutputStream(FileOutputStream(tmpDef), 256 * 1024).use { defOut ->
                             DeflaterOutputStream(defOut, deflater, 256 * 1024).use { dos ->
@@ -220,7 +220,7 @@ object ZipAligner {
                         val nameBytes = name.toByteArray(Charsets.UTF_8)
                         val crc = crc32(rawData)
                         val compOut = ByteArrayOutputStream(rawData.size / 2 + 64)
-                        val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, true)
+                        val deflater = Deflater(5, true)
                         DeflaterOutputStream(compOut, deflater).use { it.write(rawData) }
                         deflater.end()
                         val compBytes = compOut.toByteArray()
@@ -561,7 +561,7 @@ object ZipAligner {
                 override fun write(b: Int) { out.write(b); bytesWritten++ }
                 override fun write(b: ByteArray, off: Int, len: Int) { out.write(b, off, len); bytesWritten += len }
             }
-            ZipOutputStream(countingOut).use { zos ->
+            ZipOutputStream(countingOut).apply { setLevel(5) }.use { zos ->
                 fun putBytes(name: String, bytes: ByteArray, store: Boolean) {
                     val outEntry = ZipEntry(name)
                     if (store || mustBeStored(name, storeNativeLibs, storeResourcesArsc)) {

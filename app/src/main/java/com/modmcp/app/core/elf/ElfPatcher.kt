@@ -1,7 +1,11 @@
 package com.modmcp.app.core.elf
 
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 /**
  * Pure-Kotlin ELF64/ELF32 inspector & binary patcher:
@@ -25,6 +29,7 @@ object ElfPatcher {
 
     private const val SHT_STRTAB = 3L
     private const val SHT_DYNAMIC = 6L
+    private const val SHT_DYNSYM = 11L
     private const val DT_NULL = 0L
     private const val DT_NEEDED = 1L
     private const val DT_STRTAB = 5L
@@ -570,5 +575,99 @@ object ElfPatcher {
                 else -> null
             }
         }.getOrNull()
+    }
+
+    fun extractSymbolsAndStrings(file: File, query: String? = null, limit: Int = 150): JSONObject {
+        val q = query?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+        val maxHits = limit.coerceIn(1, 500)
+        val exports = JSONArray()
+        val imports = JSONArray()
+        val jniMethods = JSONArray()
+        val strings = JSONArray()
+
+        RandomAccessFile(file, "r").use { raf ->
+            val r = Reader(raf)
+            val fileLen = raf.length()
+            val layout = parseElf(r, fileLen) ?: throw IllegalStateException("Not a valid ELF binary")
+            val shstr = layout.sections.getOrNull(layout.eShstrndx)
+                ?.takeIf { it.type == SHT_STRTAB && it.offset > 0 && it.offset + it.size <= fileLen }
+
+            // 1. Parse .dynsym / .dynstr
+            val dynsym = layout.sections.firstOrNull { it.type == SHT_DYNSYM && it.size > 0 && it.offset + it.size <= fileLen }
+            val dynstr = dynsym?.let { layout.sections.getOrNull(it.link) }
+                ?.takeIf { it.size > 0 && it.offset + it.size <= fileLen }
+            if (dynsym != null && dynstr != null) {
+                val symBytes = ByteArray(dynsym.size.coerceAtMost(32L * 1024L * 1024L).toInt())
+                val strBytes = ByteArray(dynstr.size.coerceAtMost(32L * 1024L * 1024L).toInt())
+                raf.seek(dynsym.offset); raf.readFully(symBytes)
+                raf.seek(dynstr.offset); raf.readFully(strBytes)
+                val bb = ByteBuffer.wrap(symBytes).order(ByteOrder.LITTLE_ENDIAN)
+                val stride = if (layout.is64) 24 else 16
+                val count = symBytes.size / stride
+                for (i in 0 until count) {
+                    val base = i * stride
+                    val nameOff = bb.getInt(base)
+                    val symVal = if (layout.is64) bb.getLong(base + 8) else (bb.getInt(base + 4).toLong() and 0xFFFFFFFFL)
+                    val symSize = if (layout.is64) bb.getLong(base + 16) else (bb.getInt(base + 8).toLong() and 0xFFFFFFFFL)
+                    val shndx = if (layout.is64) (bb.getShort(base + 6).toInt() and 0xFFFF) else (bb.getShort(base + 14).toInt() and 0xFFFF)
+                    if (nameOff <= 0 || nameOff >= strBytes.size) continue
+                    var end = nameOff
+                    while (end < strBytes.size && strBytes[end].toInt() != 0) end++
+                    val name = String(strBytes, nameOff, end - nameOff, Charsets.UTF_8)
+                    if (name.isEmpty()) continue
+                    if (q != null && !name.lowercase().contains(q)) continue
+
+                    val isJni = name.startsWith("Java_") || name == "JNI_OnLoad"
+                    if (shndx == 0) {
+                        if (imports.length() < maxHits) imports.put(name)
+                    } else {
+                        val fOff = vaddrToFileOffset(layout.loads, symVal)
+                        val obj = JSONObject()
+                            .put("name", name)
+                            .put("vaddrHex", "0x" + java.lang.Long.toHexString(symVal))
+                            .put("fileOffsetHex", fOff?.let { "0x" + java.lang.Long.toHexString(it) } ?: JSONObject.NULL)
+                            .put("size", symSize)
+                        if (isJni && jniMethods.length() < maxHits) jniMethods.put(obj)
+                        if (exports.length() < maxHits) exports.put(obj)
+                    }
+                }
+            }
+
+            // 2. Scan .rodata (and .data) for printable ASCII strings
+            val strSecs = layout.sections.filter { s ->
+                val n = if (shstr != null && s.nameOff >= 0 && s.nameOff < shstr.size) r.cstring(shstr.offset + s.nameOff, 128) else ""
+                (n == ".rodata" || n == ".rodata.str1.1") && s.size in 1..(24L * 1024L * 1024L) && s.offset + s.size <= fileLen
+            }
+            for (sec in strSecs) {
+                if (strings.length() >= maxHits) break
+                val buf = ByteArray(sec.size.toInt())
+                raf.seek(sec.offset); raf.readFully(buf)
+                var pos = 0
+                while (pos < buf.size && strings.length() < maxHits) {
+                    val b = buf[pos].toInt() and 0xFF
+                    if (b !in 32..126) { pos++; continue }
+                    var end = pos
+                    while (end < buf.size && (buf[end].toInt() and 0xFF) in 32..126 && end - pos < 512) end++
+                    if (end < buf.size && buf[end].toInt() == 0 && end - pos >= 4) {
+                        val s = String(buf, pos, end - pos, Charsets.US_ASCII)
+                        if (q == null || s.lowercase().contains(q)) {
+                            strings.put(
+                                JSONObject()
+                                    .put("value", s)
+                                    .put("vaddrHex", "0x" + java.lang.Long.toHexString(sec.addr + pos))
+                                    .put("fileOffsetHex", "0x" + java.lang.Long.toHexString(sec.offset + pos))
+                            )
+                        }
+                    }
+                    pos = end + 1
+                }
+            }
+        }
+
+        return JSONObject()
+            .put("jniMethods", jniMethods)
+            .put("exports", exports)
+            .put("imports", imports)
+            .put("strings", strings)
     }
 }

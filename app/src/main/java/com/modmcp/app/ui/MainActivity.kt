@@ -60,14 +60,22 @@ class MainActivity : ComponentActivity() {
     private lateinit var tvSafFolderStatus: TextView
     private lateinit var btnPickSafFolder: Button
     private lateinit var btnRevokeSaf: Button
-    private lateinit var tvSessionStatus: TextView
-    private lateinit var btnPickWorkspaceApk: Button
+    private lateinit var tvHostIpBadge: TextView
     private lateinit var etPort: EditText
     private lateinit var cbLanBind: CheckBox
     private lateinit var cbWriteApproval: CheckBox
-    private lateinit var tvMcpUrlAndToken: TextView
+    private lateinit var tvMcpUrl: TextView
+    private lateinit var tvMcpSseUrl: TextView
+    private lateinit var tvMcpToken: TextView
+    private lateinit var tvMcpAuthHeader: TextView
+    private lateinit var btnCopyUrl: Button
+    private lateinit var btnCopySse: Button
+    private lateinit var btnCopyToken: Button
+    private lateinit var btnRotateToken: Button
+    private lateinit var btnCopyHeader: Button
     private lateinit var btnToggleMcp: Button
     private lateinit var btnCopyMcpConfig: Button
+    private lateinit var btnCopyCurl: Button
 
     // Tab 2 (Tools Studio)
     private lateinit var etToolSearch: EditText
@@ -124,7 +132,7 @@ class MainActivity : ComponentActivity() {
             val r2Ok = R2Engine.isAvailable()
             if (r2Ok) runCatching { R2Engine.ensureSleighDir(applicationContext) }
             withContext(Dispatchers.Main) {
-                tvEngineStatus.text = "Engines: Capstone/Keystone=${if (asmOk) "OK" else "ERR"} • R2/Ghidra=${if (r2Ok) "OK" else "ERR"} • ARSCLib + Smali 3.0.10"
+                tvEngineStatus.text = "Engines: Capstone/Keystone=${if (asmOk) "OK" else "ERR"} • R2/Ghidra=${if (r2Ok) "OK" else "ERR"} • JADX + ARSC + Smali"
             }
         }
 
@@ -153,14 +161,22 @@ class MainActivity : ComponentActivity() {
         tvSafFolderStatus = findViewById(R.id.tvSafFolderStatus)
         btnPickSafFolder = findViewById(R.id.btnPickSafFolder)
         btnRevokeSaf = findViewById(R.id.btnRevokeSaf)
-        tvSessionStatus = findViewById(R.id.tvSessionStatus)
-        btnPickWorkspaceApk = findViewById(R.id.btnPickWorkspaceApk)
+        tvHostIpBadge = findViewById(R.id.tvHostIpBadge)
         etPort = findViewById(R.id.etPort)
         cbLanBind = findViewById(R.id.cbLanBind)
         cbWriteApproval = findViewById(R.id.cbWriteApproval)
-        tvMcpUrlAndToken = findViewById(R.id.tvMcpUrlAndToken)
+        tvMcpUrl = findViewById(R.id.tvMcpUrl)
+        tvMcpSseUrl = findViewById(R.id.tvMcpSseUrl)
+        tvMcpToken = findViewById(R.id.tvMcpToken)
+        tvMcpAuthHeader = findViewById(R.id.tvMcpAuthHeader)
+        btnCopyUrl = findViewById(R.id.btnCopyUrl)
+        btnCopySse = findViewById(R.id.btnCopySse)
+        btnCopyToken = findViewById(R.id.btnCopyToken)
+        btnRotateToken = findViewById(R.id.btnRotateToken)
+        btnCopyHeader = findViewById(R.id.btnCopyHeader)
         btnToggleMcp = findViewById(R.id.btnToggleMcp)
         btnCopyMcpConfig = findViewById(R.id.btnCopyMcpConfig)
+        btnCopyCurl = findViewById(R.id.btnCopyCurl)
 
         etToolSearch = findViewById(R.id.etToolSearch)
         llToolCategories = findViewById(R.id.llToolCategories)
@@ -194,6 +210,13 @@ class MainActivity : ComponentActivity() {
         selectTab(0)
     }
 
+    private fun currentMcpParams(): Triple<String, Int, String> {
+        val port = etPort.text.toString().toIntOrNull()?.coerceIn(1024, 65535) ?: 8765
+        val host = if (cbLanBind.isChecked) (getDeviceLanIp() ?: "127.0.0.1") else "127.0.0.1"
+        val token = ModMcpApp.getOrCreateToken(this)
+        return Triple(host, port, token)
+    }
+
     private fun setupMcpTab() {
         btnPickSafFolder.setOnClickListener {
             safTreePicker.launch(WorkspaceSandbox.getAuthorizedTreeUri(this))
@@ -203,13 +226,44 @@ class MainActivity : ComponentActivity() {
             ModMcpApp.log("Cleared authorized SAF workspace folder.")
             refreshAllStatus()
         }
-        btnPickWorkspaceApk.setOnClickListener { showApkPickerDialog() }
 
         cbWriteApproval.setOnCheckedChangeListener { _, checked ->
             ModToolRegistry.requireWriteApproval = checked
             ModMcpApp.log("Write/Build manual UI approval = $checked")
         }
         cbLanBind.setOnCheckedChangeListener { _, _ -> refreshMcpBanner() }
+        etPort.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { refreshMcpBanner() }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        btnCopyUrl.setOnClickListener {
+            val (host, port, _) = currentMcpParams()
+            copyText("MCP URL", "http://$host:$port/mcp")
+        }
+        btnCopySse.setOnClickListener {
+            val (host, port, token) = currentMcpParams()
+            copyText("SSE URL", "http://$host:$port/mcp/sse?token=$token")
+        }
+        btnCopyToken.setOnClickListener {
+            val (_, _, token) = currentMcpParams()
+            copyText("Bearer Token", token)
+        }
+        btnRotateToken.setOnClickListener {
+            ModMcpApp.regenerateToken(this)
+            if (McpForegroundService.isRunning()) {
+                val port = etPort.text.toString().toIntOrNull()?.coerceIn(1024, 65535) ?: 8765
+                McpForegroundService.stopServer(this)
+                McpForegroundService.startServer(this, port, cbLanBind.isChecked)
+            }
+            refreshMcpBanner()
+            Toast.makeText(this, "Generated new Bearer token!", Toast.LENGTH_SHORT).show()
+        }
+        btnCopyHeader.setOnClickListener {
+            val (_, _, token) = currentMcpParams()
+            copyText("Auth Header", "Authorization: Bearer $token")
+        }
 
         btnToggleMcp.setOnClickListener {
             if (McpForegroundService.isRunning()) {
@@ -226,9 +280,7 @@ class MainActivity : ComponentActivity() {
         }
 
         btnCopyMcpConfig.setOnClickListener {
-            val port = etPort.text.toString().toIntOrNull() ?: 8765
-            val token = ModMcpApp.getOrCreateToken(this)
-            val host = if (cbLanBind.isChecked) (getDeviceLanIp() ?: "127.0.0.1") else "127.0.0.1"
+            val (host, port, token) = currentMcpParams()
             val cfg = JSONObject().put(
                 "mcpServers",
                 JSONObject().put(
@@ -239,7 +291,13 @@ class MainActivity : ComponentActivity() {
                         .put("headers", JSONObject().put("Authorization", "Bearer $token"))
                 )
             ).toString(2)
-            copyText("ModMCP Config", cfg)
+            copyText("MCP JSON Config", cfg)
+        }
+
+        btnCopyCurl.setOnClickListener {
+            val (host, port, token) = currentMcpParams()
+            val curl = """curl -s -X POST "http://$host:$port/mcp" -H "Authorization: Bearer $token" -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'"""
+            copyText("Curl Test Command", curl)
         }
     }
 
@@ -251,58 +309,6 @@ class MainActivity : ComponentActivity() {
         val port = etPort.text.toString().toIntOrNull()?.coerceIn(1024, 65535) ?: 8765
         etPort.setText(port.toString())
         McpForegroundService.startServer(this, port, cbLanBind.isChecked)
-    }
-
-    private fun showApkPickerDialog() {
-        if (WorkspaceSandbox.getAuthorizedTreeUri(this) == null) {
-            Toast.makeText(this, "Tap 'Grant Folder Access' first!", Toast.LENGTH_SHORT).show()
-            return
-        }
-        scope.launch(Dispatchers.IO) {
-            val pkgs = runCatching {
-                WorkspaceSandbox.listFiles(this@MainActivity).filter { f ->
-                    !f.isDirectory && f.name.lowercase().let {
-                        it.endsWith(".apk") || it.endsWith(".xapk") || it.endsWith(".apks") || it.endsWith(".apkm") || it.endsWith(".zip")
-                    }
-                }
-            }.getOrElse { emptyList() }
-            withContext(Dispatchers.Main) {
-                if (pkgs.isEmpty()) {
-                    Toast.makeText(this@MainActivity, "No .apk/.xapk/.apks/.apkm files found in authorized folder.", Toast.LENGTH_LONG).show()
-                    return@withContext
-                }
-                val labels = pkgs.map { f ->
-                    val tag = if (f.name.lowercase().endsWith(".apk")) "[APK]" else "[BUNDLE->APK]"
-                    "$tag ${f.relativePath} (${f.sizeBytes / (1024 * 1024)} MB)"
-                }.toTypedArray()
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("Open APK or Merge Split Bundle")
-                    .setItems(labels) { _, which ->
-                        val picked = pkgs[which].relativePath
-                        val isApk = picked.lowercase().endsWith(".apk")
-                        val tool = if (isApk) "apk_open_session" else "apk_merge_bundle"
-                        val args = if (isApk) {
-                            JSONObject().put("apkPath", picked)
-                        } else {
-                            Toast.makeText(this@MainActivity, "Merging bundle $picked to single APK...", Toast.LENGTH_SHORT).show()
-                            JSONObject().put("bundlePath", picked).put("autoOpenSession", true)
-                        }
-                        scope.launch(Dispatchers.IO) {
-                            val res = ModToolRegistry.execute(this@MainActivity, tool, args, fromMcp = false)
-                            withContext(Dispatchers.Main) {
-                                if (!res.optBoolean("ok")) {
-                                    Toast.makeText(this@MainActivity, res.optString("error"), Toast.LENGTH_LONG).show()
-                                } else {
-                                    val msg = if (isApk) "Session opened: $picked" else "Merged & opened: ${res.getJSONObject("result").optString("outputWorkspacePath")}"
-                                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
-                                }
-                                refreshAllStatus()
-                            }
-                        }
-                    }
-                    .show()
-            }
-        }
     }
 
     private fun setupStudioTab() {
@@ -523,39 +529,32 @@ class MainActivity : ComponentActivity() {
             tvSafFolderStatus.text = "No workspace folder authorized yet — tap 'Grant Folder Access'"
             tvSafFolderStatus.setTextColor(ContextCompat.getColor(this, R.color.accent_amber))
         }
-
-        val activeId = ModSessionManager.activeSessionId
-        val sess = activeId?.let { runCatching { ModSessionManager.resolveSession(it) }.getOrNull() }
-        if (sess != null) {
-            val diffs = sess.listStagedEntries().size + sess.removals.size
-            tvSessionStatus.text = "Session: ${sess.id}\nSource: ${sess.workspaceRelPath} (${sess.sourceApk.length() / 1024} KB)\nStaged Changes: $diffs"
-        } else {
-            tvSessionStatus.text = "No active APK session"
-        }
         refreshMcpBanner()
     }
 
     private fun refreshMcpBanner() {
         val running = McpForegroundService.isRunning()
-        val port = etPort.text.toString().toIntOrNull() ?: 8765
-        val host = if (cbLanBind.isChecked) (getDeviceLanIp() ?: "0.0.0.0") else "127.0.0.1"
-        val token = ModMcpApp.getOrCreateToken(this)
+        val (host, port, token) = currentMcpParams()
 
         tvMcpBadge.text = if (running) "MCP ON :$port" else "MCP OFF"
         tvMcpBadge.isSelected = running
         tvMcpBadge.setTextColor(ContextCompat.getColor(this, if (running) R.color.accent_green else R.color.text_secondary))
+        tvHostIpBadge.text = "$host:$port"
 
         btnToggleMcp.text = if (running) "Stop MCP Server" else "Start MCP Server"
         btnToggleMcp.background = ContextCompat.getDrawable(this, if (running) R.drawable.bg_btn_danger else R.drawable.bg_btn_success)
 
-        tvMcpUrlAndToken.text = "Streamable HTTP: http://$host:$port/mcp\nSSE: http://$host:$port/mcp/sse?token=$token\nBearer Token: $token"
+        tvMcpUrl.text = "http://$host:$port/mcp"
+        tvMcpSseUrl.text = "http://$host:$port/mcp/sse?token=$token"
+        tvMcpToken.text = token
+        tvMcpAuthHeader.text = "Authorization: Bearer $token"
     }
 
     private fun refreshDiffs() {
         llDiffList.removeAllViews()
         val sess = ModSessionManager.activeSessionId?.let { runCatching { ModSessionManager.resolveSession(it) }.getOrNull() }
         if (sess == null) {
-            tvDiffSummary.text = "No active session"
+            tvDiffSummary.text = "Waiting for LLM via MCP (no staged edits yet)"
             return
         }
         val staged = sess.listStagedEntries()

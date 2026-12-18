@@ -10,6 +10,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 
@@ -33,6 +34,52 @@ object ModSessionManager {
         val removals: MutableSet<String> = ConcurrentHashMap.newKeySet(),
         val createdAtMs: Long = System.currentTimeMillis()
     ) {
+        private var cachedZip: ZipFile? = null
+        private var cachedEntries: LinkedHashMap<String, ZipEntry>? = null
+        private val stampGen = AtomicLong(1L)
+        private val entryStamps = ConcurrentHashMap<String, Long>()
+        val arscStamp = AtomicLong(1L)
+        val globalStamp = AtomicLong(1L)
+
+        @Synchronized
+        private fun ensureZip(): Pair<ZipFile, LinkedHashMap<String, ZipEntry>> {
+            val z = cachedZip ?: ZipFile(sourceApk).also { cachedZip = it }
+            val m = cachedEntries ?: LinkedHashMap<String, ZipEntry>().apply {
+                val en = z.entries()
+                while (en.hasMoreElements()) {
+                    val e = en.nextElement()
+                    if (!e.isDirectory) put(e.name, e)
+                }
+                cachedEntries = this
+            }
+            return z to m
+        }
+
+        fun entryStamp(entryPath: String): Long {
+            val clean = sanitizeEntryPath(entryPath)
+            return entryStamps[clean] ?: 0L
+        }
+
+        private fun touchStamp(clean: String) {
+            val next = stampGen.incrementAndGet()
+            entryStamps[clean] = next
+            globalStamp.incrementAndGet()
+            if (clean == "resources.arsc") arscStamp.incrementAndGet()
+        }
+
+        @Synchronized
+        fun closeResources() {
+            runCatching { cachedZip?.close() }
+            cachedZip = null
+            cachedEntries = null
+        }
+
+        @Synchronized
+        fun baseEntryNames(): Set<String> = ensureZip().second.keys
+
+        @Synchronized
+        fun baseEntryInfo(entryPath: String): ZipEntry? = ensureZip().second[sanitizeEntryPath(entryPath)]
+
         @Synchronized
         fun overlayFile(entryPath: String): File = File(overlayDir, sanitizeEntryPath(entryPath))
 
@@ -44,7 +91,7 @@ object ModSessionManager {
             val clean = sanitizeEntryPath(entryPath)
             if (clean in removals) return false
             if (overlayFile(clean).exists()) return true
-            ZipFile(sourceApk).use { zf -> return zf.getEntry(clean) != null }
+            return ensureZip().second.containsKey(clean)
         }
 
         @Synchronized
@@ -53,10 +100,9 @@ object ModSessionManager {
             require(clean !in removals) { "Entry marked deleted: $clean" }
             val ov = overlayFile(clean)
             if (ov.exists()) return ov.readBytes()
-            ZipFile(sourceApk).use { zf ->
-                val e = zf.getEntry(clean) ?: throw IllegalArgumentException("Entry not found in APK: $clean")
-                return zf.getInputStream(e).use { it.readBytes() }
-            }
+            val (zf, entries) = ensureZip()
+            val e = entries[clean] ?: throw IllegalArgumentException("Entry not found in APK: $clean")
+            return zf.getInputStream(e).use { it.readBytes() }
         }
 
         /**
@@ -69,10 +115,9 @@ object ModSessionManager {
             removals.remove(clean)
             val ov = overlayFile(clean)
             if (!ov.exists()) {
-                val bytes = ZipFile(sourceApk).use { zf ->
-                    val e = zf.getEntry(clean) ?: throw IllegalArgumentException("Entry not found: $clean")
-                    zf.getInputStream(e).use { it.readBytes() }
-                }
+                val (zf, entries) = ensureZip()
+                val e = entries[clean] ?: throw IllegalArgumentException("Entry not found: $clean")
+                val bytes = zf.getInputStream(e).use { it.readBytes() }
                 val bak = backupFile(clean)
                 if (!bak.exists()) {
                     bak.parentFile?.mkdirs()
@@ -81,6 +126,7 @@ object ModSessionManager {
                 ov.parentFile?.mkdirs()
                 ov.writeBytes(bytes)
             }
+            touchStamp(clean)
             return ov
         }
 
@@ -91,16 +137,16 @@ object ModSessionManager {
             val ov = overlayFile(clean)
             val bak = backupFile(clean)
             if (!bak.exists()) {
-                ZipFile(sourceApk).use { zf ->
-                    val e = zf.getEntry(clean)
-                    if (e != null) {
-                        bak.parentFile?.mkdirs()
-                        bak.writeBytes(zf.getInputStream(e).use { it.readBytes() })
-                    }
+                val (zf, entries) = ensureZip()
+                val e = entries[clean]
+                if (e != null) {
+                    bak.parentFile?.mkdirs()
+                    bak.writeBytes(zf.getInputStream(e).use { it.readBytes() })
                 }
             }
             ov.parentFile?.mkdirs()
             ov.writeBytes(bytes)
+            touchStamp(clean)
         }
 
         @Synchronized
@@ -108,6 +154,7 @@ object ModSessionManager {
             val clean = sanitizeEntryPath(entryPath)
             overlayFile(clean).delete()
             removals.add(clean)
+            touchStamp(clean)
         }
 
         @Synchronized
@@ -117,6 +164,7 @@ object ModSessionManager {
             val ov = overlayFile(clean)
             val existed = ov.exists()
             if (existed) ov.delete()
+            if (removedFlag || existed) touchStamp(clean)
             return removedFlag || existed
         }
 
@@ -135,13 +183,9 @@ object ModSessionManager {
 
         @Synchronized
         fun listAllEntryNames(): List<String> {
-            val names = LinkedHashSet<String>()
-            ZipFile(sourceApk).use { zf ->
-                val en = zf.entries()
-                while (en.hasMoreElements()) {
-                    val e = en.nextElement()
-                    if (!e.isDirectory && e.name !in removals) names += e.name
-                }
+            val names = LinkedHashSet<String>(ensureZip().second.size + 16)
+            for (n in ensureZip().second.keys) {
+                if (n !in removals) names += n
             }
             names.addAll(listStagedEntries().keys.filter { it !in removals })
             return names.sorted()
@@ -219,8 +263,40 @@ object ModSessionManager {
     fun closeSession(sessionId: String): Boolean {
         val s = sessions.remove(sessionId) ?: return false
         if (activeSessionId == sessionId) activeSessionId = sessions.keys.firstOrNull()
+        s.closeResources()
         s.rootDir.deleteRecursively()
         return true
+    }
+
+    fun getDiffSummary(session: Session): JSONObject {
+        val staged = session.listStagedEntries()
+        val modified = JSONArray()
+        val added = JSONArray()
+        val deleted = JSONArray()
+        for ((path, f) in staged.toSortedMap()) {
+            val orig = session.baseEntryInfo(path)
+            if (orig != null) {
+                modified.put(
+                    JSONObject()
+                        .put("path", path)
+                        .put("origSize", orig.size)
+                        .put("newSize", f.length())
+                        .put("deltaBytes", f.length() - orig.size)
+                )
+            } else {
+                added.put(JSONObject().put("path", path).put("newSize", f.length()))
+            }
+        }
+        session.removals.sorted().forEach { deleted.put(it) }
+        return JSONObject()
+            .put("sessionId", session.id)
+            .put("sourceApk", session.workspaceRelPath)
+            .put("modifiedCount", modified.length())
+            .put("addedCount", added.length())
+            .put("deletedCount", deleted.length())
+            .put("modified", modified)
+            .put("added", added)
+            .put("deleted", deleted)
     }
 
     fun listZipEntries(session: Session, prefix: String? = null, regex: String? = null, limit: Int = 200): JSONArray {
@@ -229,18 +305,15 @@ object ModSessionManager {
         val pfx = prefix?.trim()?.trimStart('/')?.takeIf { it.isNotBlank() }
 
         val entriesMap = LinkedHashMap<String, JSONObject>()
-        ZipFile(session.sourceApk).use { zf ->
-            val en = zf.entries()
-            while (en.hasMoreElements()) {
-                val e = en.nextElement()
-                if (e.isDirectory || e.name in session.removals) continue
-                entriesMap[e.name] = JSONObject()
-                    .put("path", e.name)
-                    .put("size", e.size)
-                    .put("compressedSize", e.compressedSize)
-                    .put("stored", e.method == ZipEntry.STORED)
-                    .put("modified", staged.containsKey(e.name))
-            }
+        for (n in session.baseEntryNames()) {
+            if (n in session.removals) continue
+            val e = session.baseEntryInfo(n) ?: continue
+            entriesMap[e.name] = JSONObject()
+                .put("path", e.name)
+                .put("size", e.size)
+                .put("compressedSize", e.compressedSize)
+                .put("stored", e.method == ZipEntry.STORED)
+                .put("modified", staged.containsKey(e.name))
         }
         for ((k, f) in staged) {
             if (k in session.removals) continue
@@ -279,11 +352,7 @@ object ModSessionManager {
     ): BuildResult {
         val t0 = System.currentTimeMillis()
         val staged = session.listStagedEntries()
-        val existingSet = HashSet<String>()
-        ZipFile(session.sourceApk).use { zf ->
-            val en = zf.entries()
-            while (en.hasMoreElements()) existingSet += en.nextElement().name
-        }
+        val existingSet = session.baseEntryNames()
         val replacements = LinkedHashMap<String, File>()
         val additions = LinkedHashMap<String, File>()
         for ((path, file) in staged) {

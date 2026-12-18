@@ -9,6 +9,7 @@ import com.modmcp.app.core.dex.DexSmaliEngine
 import com.modmcp.app.core.elf.ElfPatcher
 import com.modmcp.app.core.native.Il2CppParser
 import com.modmcp.app.core.session.ModSessionManager
+import com.modmcp.app.core.sign.ApkSignerHelper
 import com.modmcp.app.core.storage.WorkspaceSandbox
 import com.uamt.mcp.NativeEngine
 import com.uamt.mcp.R2Engine
@@ -330,6 +331,51 @@ object ModToolRegistry {
                 .put("sizeBytes", res.sizeBytes)
                 .put("elapsedMs", res.elapsedMs)
         },
+        ToolDef(
+            name = "apk_quick_audit",
+            category = "Workspace & Session",
+            description = "Fast parallel scan of APK frameworks/protections (IL2CPP, Unity, Flutter, PairIP), URLs, billing classes, signature checks, and JNI native bindings.",
+            isWriteOp = false,
+            params = listOf(ParamSpec("sessionId", "string", "Optional session ID", false, ""))
+        ) { _, args ->
+            val s = ModSessionManager.resolveSession(args.optStrOrNull("sessionId"))
+            val manifest = ManifestArscEngine.getManifestInfo(s)
+            DexSmaliEngine.quickAuditDex(s).put("manifestSummary", manifest)
+        },
+        ToolDef(
+            name = "apk_diff_session",
+            category = "Workspace & Session",
+            description = "Preview all staged modified, added, and deleted entries in the current session with exact size deltas before building.",
+            isWriteOp = false,
+            params = listOf(ParamSpec("sessionId", "string", "Optional session ID", false, ""))
+        ) { _, args ->
+            val s = ModSessionManager.resolveSession(args.optStrOrNull("sessionId"))
+            ModSessionManager.getDiffSummary(s)
+        },
+        ToolDef(
+            name = "apk_verify_signature",
+            category = "Workspace & Session",
+            description = "Verify V1/V2/V3 APK signatures, signer SHA-256 certificates, min/targetSdk, and 4B/16KB ZIP alignment on a workspace APK (or active session source).",
+            isWriteOp = false,
+            params = listOf(
+                ParamSpec("apkPath", "string", "Workspace-relative APK path (e.g. modded_app.apk); blank = current session source", false, ""),
+                ParamSpec("sessionId", "string", "Optional session ID", false, "")
+            )
+        ) { ctx, args ->
+            val p = args.optStrOrNull("apkPath")
+            if (p != null) {
+                val tmp = File(ctx.cacheDir, "verify_${System.currentTimeMillis()}.apk")
+                try {
+                    WorkspaceSandbox.copyFromWorkspaceToTemp(ctx, p, tmp)
+                    ApkSignerHelper.verifyApk(tmp).put("workspacePath", p)
+                } finally {
+                    tmp.delete()
+                }
+            } else {
+                val s = ModSessionManager.resolveSession(args.optStrOrNull("sessionId"))
+                ApkSignerHelper.verifyApk(s.sourceApk).put("workspacePath", s.workspaceRelPath)
+            }
+        },
 
         // ==================== 2. ZIP / ASSETS / RAW ENTRIES ====================
         ToolDef(
@@ -618,6 +664,21 @@ object ModToolRegistry {
                 args.str("valueKind", "auto"), args.str("qualifier", "")
             )
         },
+        ToolDef(
+            name = "arsc_resolve_id",
+            category = "Resources (ARSC)",
+            description = "Resolve any hex resource ID (0x7f0a0123 / decimal) or @type/name directly between DEX code IDs and ARSC values.",
+            isWriteOp = false,
+            params = listOf(
+                ParamSpec("query", "string", "Hex ID e.g. 0x7f080050 or name e.g. @string/app_name", true, ""),
+                ParamSpec("sessionId", "string", "Optional session ID", false, "")
+            )
+        ) { _, args ->
+            ManifestArscEngine.resolveResourceId(
+                ModSessionManager.resolveSession(args.optStrOrNull("sessionId")),
+                args.str("query")
+            )
+        },
 
         // ==================== 5. DEX & SMALI ====================
         ToolDef(
@@ -773,6 +834,63 @@ object ModToolRegistry {
                 ModSessionManager.resolveSession(args.optStrOrNull("sessionId")),
                 args.str("targetClass"), args.str("targetMethod"),
                 args.str("hookClass"), args.str("hookMethod"), args.optStrOrNull("dexName")
+            )
+        },
+        ToolDef(
+            name = "dex_decompile_java",
+            category = "DEX & Smali",
+            description = "Low-RAM JADX Java decompiler for 1 to 4 classes at a time (isolated mini-DEX so phone RAM stays tiny).",
+            isWriteOp = false,
+            params = listOf(
+                ParamSpec("className", "string", "Single class or comma-separated (up to 4) e.g. com.example.MainActivity", false, ""),
+                ParamSpec("classNames", "array", "Optional JSON array of 1-4 class names", false, "[]"),
+                ParamSpec("dexName", "string", "Optional specific DEX to check first", false, ""),
+                ParamSpec("sessionId", "string", "Optional session ID", false, "")
+            )
+        ) { _, args ->
+            val list = LinkedHashSet<String>()
+            args.strList("classNames").forEach { list += it }
+            args.optStrOrNull("className")?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }?.forEach { list += it }
+            DexSmaliEngine.decompileJava(
+                ModSessionManager.resolveSession(args.optStrOrNull("sessionId")),
+                list.toList(),
+                args.optStrOrNull("dexName")
+            )
+        },
+        ToolDef(
+            name = "dex_list_methods",
+            category = "DEX & Smali",
+            description = "List all fields and method signatures (with access flags & instruction counts) of a DEX class without dumping huge Smali.",
+            isWriteOp = false,
+            params = listOf(
+                ParamSpec("className", "string", "Class e.g. com.example.MainActivity", true, ""),
+                ParamSpec("dexName", "string", "Optional specific DEX", false, ""),
+                ParamSpec("sessionId", "string", "Optional session ID", false, "")
+            )
+        ) { _, args ->
+            DexSmaliEngine.listClassMembers(
+                ModSessionManager.resolveSession(args.optStrOrNull("sessionId")),
+                args.str("className"), args.optStrOrNull("dexName")
+            )
+        },
+        ToolDef(
+            name = "dex_patch_method_return",
+            category = "DEX & Smali",
+            description = "1-click bytecode patcher: replace any DEX method body to safely return void, bool, int, long, null, or string.",
+            isWriteOp = true,
+            params = listOf(
+                ParamSpec("targetClass", "string", "Target class e.g. com.example.LicenseCheck", true, ""),
+                ParamSpec("targetMethod", "string", "Method name or full sig e.g. isPremium or isPremium()Z", true, ""),
+                ParamSpec("returnKind", "string", "void | bool | int | long | null | string", true, "bool"),
+                ParamSpec("value", "string", "Return value e.g. true, 999999, VIP", false, "true"),
+                ParamSpec("dexName", "string", "Optional specific DEX", false, ""),
+                ParamSpec("sessionId", "string", "Optional session ID", false, "")
+            )
+        ) { _, args ->
+            DexSmaliEngine.patchMethodReturn(
+                ModSessionManager.resolveSession(args.optStrOrNull("sessionId")),
+                args.str("targetClass"), args.str("targetMethod"),
+                args.str("returnKind"), args.str("value", ""), args.optStrOrNull("dexName")
             )
         },
 
@@ -1016,6 +1134,88 @@ object ModToolRegistry {
             out
         },
         ToolDef(
+            name = "so_patch_return",
+            category = "Native .so & IL2CPP",
+            description = "1-click ARM64 .so function stub patcher using Keystone: return bool, int32, int64, float, void (RET), or NOP N instructions.",
+            isWriteOp = true,
+            params = listOf(
+                ParamSpec("soPath", "string", "Target .so path e.g. lib/arm64-v8a/libil2cpp.so", true, ""),
+                ParamSpec("address", "string", "Target vaddr or file offset e.g. 0x123450", true, ""),
+                ParamSpec("addressType", "string", "vaddr | file_offset", false, "vaddr"),
+                ParamSpec("returnKind", "string", "bool | int | long | float | void | nop", true, "bool"),
+                ParamSpec("value", "string", "Value e.g. true, 999999, 10.5 (or NOP count)", false, "true"),
+                ParamSpec("applyPatch", "boolean", "Write bytes into .so (false = dry-run verify)", false, "true"),
+                ParamSpec("sessionId", "string", "Optional session ID", false, "")
+            )
+        ) { _, args ->
+            val kind = args.str("returnKind").trim().lowercase()
+            val vStr = args.str("value", "").trim()
+            val asmText = when (kind) {
+                "void" -> "ret"
+                "bool", "boolean" -> {
+                    val b = if (vStr.lowercase() in setOf("true", "1", "yes")) 1 else 0
+                    "movz w0, #$b; ret"
+                }
+                "int", "int32", "integer" -> buildArm64MovW0Asm(vStr.toLong().toInt()) + "; ret"
+                "float" -> {
+                    val bits = java.lang.Float.floatToRawIntBits(vStr.toFloat())
+                    buildArm64MovW0Asm(bits) + "; fmov s0, w0; ret"
+                }
+                "long", "int64" -> buildArm64MovX0Asm(vStr.toLong()) + "; ret"
+                "nop" -> {
+                    val cnt = (vStr.toIntOrNull() ?: 1).coerceIn(1, 32)
+                    List(cnt) { "nop" }.joinToString("; ")
+                }
+                else -> throw IllegalArgumentException("Unsupported returnKind: $kind")
+            }
+            val addr = parseHexOrDecLong(args.str("address"))
+            val encoded = NativeEngine.assemble(asmText, addr, NativeEngine.MODE_ARM64)
+            val roundTrip = NativeEngine.disasm(encoded, addr, NativeEngine.MODE_ARM64)
+            val out = JSONObject()
+                .put("asm", asmText)
+                .put("bytesHex", encoded.joinToString(" ") { "%02x".format(it) })
+                .put("sizeBytes", encoded.size)
+                .put("verifyDisasm", roundTrip)
+            if (args.optBoolean("applyPatch", true)) {
+                val s = ModSessionManager.resolveSession(args.optStrOrNull("sessionId"))
+                val clean = ModSessionManager.sanitizeEntryPath(args.str("soPath"))
+                val f = s.materializeWritableEntry(clean)
+                invalidateR2(s.id, clean)
+                val off = resolveSoOffsetOnFile(f, addr, args.str("addressType", "vaddr"))
+                RandomAccessFile(f, "rw").use { raf ->
+                    require(off + encoded.size <= raf.length()) { "Patch exceeds EOF" }
+                    raf.seek(off); raf.write(encoded); raf.fd.sync()
+                }
+                out.put("patched", true).put("soPath", clean).put("fileOffsetHex", "0x" + java.lang.Long.toHexString(off))
+            } else {
+                out.put("patched", false)
+            }
+            out
+        },
+        ToolDef(
+            name = "so_symbols_and_strings",
+            category = "Native .so & IL2CPP",
+            description = "Fast pure-Kotlin ELF .dynsym exports/imports, JNI_OnLoad/Java_* symbols, and .rodata strings with vaddr + file offsets (no r2 startup cost).",
+            isWriteOp = false,
+            params = listOf(
+                ParamSpec("soPath", "string", "Target .so path e.g. lib/arm64-v8a/libnative.so", true, ""),
+                ParamSpec("query", "string", "Optional case-insensitive filter keyword", false, ""),
+                ParamSpec("limit", "integer", "Max hits per section", false, "150"),
+                ParamSpec("sessionId", "string", "Optional session ID", false, "")
+            )
+        ) { _, args ->
+            val s = ModSessionManager.resolveSession(args.optStrOrNull("sessionId"))
+            val clean = ModSessionManager.sanitizeEntryPath(args.str("soPath"))
+            val ov = s.overlayFile(clean)
+            val file = if (ov.exists()) ov else {
+                File(s.workDir, "ro_$clean").apply {
+                    parentFile?.mkdirs()
+                    if (!exists()) writeBytes(s.readEffectiveBytes(clean))
+                }
+            }
+            ElfPatcher.extractSymbolsAndStrings(file, args.optStrOrNull("query"), args.optInt("limit", 150))
+        },
+        ToolDef(
             name = "il2cpp_parse",
             category = "Native .so & IL2CPP",
             description = "Parse Unity global-metadata.dat + libil2cpp.so to search C# types/methods/strings and resolve exact ARM64 vaddr + file offsets.",
@@ -1199,6 +1399,29 @@ object ModToolRegistry {
         }
         return ElfPatcher.vaddrToFileOffset(file, addr)
             ?: throw IllegalArgumentException("vaddr 0x${java.lang.Long.toHexString(addr)} not mapped in PT_LOAD")
+    }
+
+    private fun buildArm64MovW0Asm(value: Int): String {
+        val u = value.toLong() and 0xFFFFFFFFL
+        val lo = (u and 0xFFFFL).toInt()
+        val hi = ((u ushr 16) and 0xFFFFL).toInt()
+        return if (hi == 0) "movz w0, #0x${Integer.toHexString(lo)}"
+        else "movz w0, #0x${Integer.toHexString(lo)}; movk w0, #0x${Integer.toHexString(hi)}, lsl #16"
+    }
+
+    private fun buildArm64MovX0Asm(value: Long): String {
+        if (value == 0L) return "movz x0, #0x0"
+        val parts = mutableListOf<String>()
+        for (shift in intArrayOf(0, 16, 32, 48)) {
+            val chunk = ((value ushr shift) and 0xFFFFL).toInt()
+            if (parts.isEmpty() && (chunk != 0 || shift == 48)) {
+                parts += if (shift == 0) "movz x0, #0x${Integer.toHexString(chunk)}"
+                else "movz x0, #0x${Integer.toHexString(chunk)}, lsl #$shift"
+            } else if (chunk != 0) {
+                parts += "movk x0, #0x${Integer.toHexString(chunk)}, lsl #$shift"
+            }
+        }
+        return parts.joinToString("; ")
     }
 
     private fun decodeHex(input: String): ByteArray {
