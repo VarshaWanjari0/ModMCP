@@ -3,6 +3,8 @@ package com.modmcp.app.core.sign
 import android.content.Context
 import com.android.apksig.ApkSigner
 import com.android.apksig.ApkVerifier
+import com.reandroid.apk.AndroidFrameworks
+import com.reandroid.arsc.chunk.TableBlock
 import com.reandroid.arsc.chunk.xml.AndroidManifestBlock
 import org.json.JSONArray
 import org.json.JSONObject
@@ -12,6 +14,8 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
+import java.security.cert.X509Certificate
+import java.util.jar.JarFile
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 
@@ -20,6 +24,29 @@ object ApkSignerHelper {
     private val MIN_SDK_REGEX = Regex("""minSdkVersion\s*=\s*"(\d+)"""")
     private val TARGET_SDK_REGEX = Regex("""targetSdkVersion\s*=\s*"(\d+)"""")
 
+    private val frameworkTable: TableBlock? by lazy {
+        runCatching {
+            (AndroidFrameworks.getBestMatch(34) ?: AndroidFrameworks.getLatest())?.tableBlock
+        }.getOrNull()
+    }
+
+    private fun parseSdkVersionsFromManifestBytes(bytes: ByteArray): Pair<Int?, Int?> {
+        return runCatching {
+            val table = TableBlock().apply { getOrCreatePackage(0x7f, "tmp.verify") }
+            frameworkTable?.let { runCatching { table.addFramework(it) } }
+            val pkg = table.pickOne(0x7f)
+            val manifest = AndroidManifestBlock().apply {
+                if (pkg != null) setPackageBlock(pkg)
+                readBytes(ByteArrayInputStream(bytes))
+                if (pkg != null) setPackageBlock(pkg)
+            }
+            val xml = manifest.serializeToXml()
+            val min = MIN_SDK_REGEX.find(xml)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val target = TARGET_SDK_REGEX.find(xml)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            min to target
+        }.getOrDefault(null to null)
+    }
+
     private fun extractMinSdkVersion(inputApk: File): Int {
         return ZipFile(inputApk).use { zf ->
             val manifestEntry = zf.getEntry("AndroidManifest.xml")
@@ -27,10 +54,7 @@ object ApkSignerHelper {
                     "APK is missing AndroidManifest.xml (${zf.size()} entries in ${inputApk.name})"
                 )
             val bytes = zf.getInputStream(manifestEntry).use { it.readBytes() }
-            runCatching {
-                val manifest = AndroidManifestBlock().apply { readBytes(ByteArrayInputStream(bytes)) }
-                MIN_SDK_REGEX.find(manifest.serializeToXml())?.groupValues?.getOrNull(1)?.toIntOrNull()
-            }.getOrNull()?.coerceIn(1, 36) ?: 21
+            parseSdkVersionsFromManifestBytes(bytes).first?.coerceIn(1, 36) ?: 21
         }
     }
 
@@ -56,11 +80,70 @@ object ApkSignerHelper {
             .sign()
     }
 
+    private fun verifyV1ViaJar(apkFile: File): Pair<Boolean, List<X509Certificate>> {
+        return runCatching {
+            JarFile(apkFile, true).use { jf ->
+                val buf = ByteArray(16384)
+                var foundCerts: List<X509Certificate> = emptyList()
+                val en = jf.entries()
+                while (en.hasMoreElements()) {
+                    val je = en.nextElement()
+                    if (je.isDirectory || je.name.startsWith("META-INF/")) continue
+                    jf.getInputStream(je).use { ins ->
+                        while (ins.read(buf) > 0) {
+                            // consume stream to trigger JAR digest verification
+                        }
+                    }
+                    val certs = je.certificates?.filterIsInstance<X509Certificate>().orEmpty()
+                    if (certs.isEmpty()) return@runCatching false to emptyList()
+                    if (foundCerts.isEmpty()) foundCerts = certs
+                }
+                (foundCerts.isNotEmpty()) to foundCerts
+            }
+        }.getOrDefault(false to emptyList())
+    }
+
     fun verifyApk(apkFile: File): JSONObject {
-        val res = ApkVerifier.Builder(apkFile).build().verify()
+        var verified = false
+        var v1 = false
+        var v2 = false
+        var v3 = false
+        var certs: List<X509Certificate> = emptyList()
+        val errArr = JSONArray()
+
+        try {
+            val res = ApkVerifier.Builder(apkFile).build().verify()
+            verified = res.isVerified
+            v1 = res.isVerifiedUsingV1Scheme
+            v2 = res.isVerifiedUsingV2Scheme
+            v3 = res.isVerifiedUsingV3Scheme
+            certs = res.signerCertificates
+            res.errors.forEach { errArr.put(it.toString()) }
+        } catch (t: Throwable) {
+            // On Android < 12 (API < 31), apksig's V1 ASN.1 parser calls BigInteger.intValueExact().
+            // Fallback cleanly: verify V2/V3 via minCheckedPlatformVersion=24 and V1 via native JarFile.
+            val v2Res = runCatching {
+                ApkVerifier.Builder(apkFile).setMinCheckedPlatformVersion(24).build().verify()
+            }.getOrNull()
+            val (jarV1Ok, jarCerts) = verifyV1ViaJar(apkFile)
+            if (v2Res != null) {
+                v2 = v2Res.isVerifiedUsingV2Scheme
+                v3 = v2Res.isVerifiedUsingV3Scheme
+                v1 = jarV1Ok
+                verified = v2Res.isVerified || jarV1Ok
+                certs = v2Res.signerCertificates.ifEmpty { jarCerts }
+                if (!verified) v2Res.errors.forEach { errArr.put(it.toString()) }
+            } else {
+                v1 = jarV1Ok
+                verified = jarV1Ok
+                certs = jarCerts
+                if (!verified) errArr.put(t.message ?: t.javaClass.simpleName)
+            }
+        }
+
         val certsArr = JSONArray()
         val sha256 = MessageDigest.getInstance("SHA-256")
-        for (cert in res.signerCertificates) {
+        for (cert in certs) {
             val digest = sha256.digest(cert.encoded).joinToString(":") { "%02X".format(it) }
             certsArr.put(
                 JSONObject()
@@ -68,8 +151,6 @@ object ApkSignerHelper {
                     .put("sha256", digest)
             )
         }
-        val errArr = JSONArray()
-        res.errors.forEach { errArr.put(it.toString()) }
 
         var minSdk: Int? = null
         var targetSdk: Int? = null
@@ -82,12 +163,19 @@ object ApkSignerHelper {
         ZipFile(apkFile).use { zf ->
             entryCount = zf.size()
             zf.getEntry("AndroidManifest.xml")?.let { me ->
-                runCatching {
-                    val xml = AndroidManifestBlock().apply {
-                        readBytes(ByteArrayInputStream(zf.getInputStream(me).use { it.readBytes() }))
-                    }.serializeToXml()
-                    minSdk = MIN_SDK_REGEX.find(xml)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                    targetSdk = TARGET_SDK_REGEX.find(xml)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                val bytes = zf.getInputStream(me).use { it.readBytes() }
+                val (mn, tg) = parseSdkVersionsFromManifestBytes(bytes)
+                minSdk = mn
+                targetSdk = tg
+            }
+            zf.getEntry("resources.arsc")?.let { ae ->
+                arscStored = (ae.method == ZipEntry.STORED)
+            }
+            val en = zf.entries()
+            while (en.hasMoreElements()) {
+                val e = en.nextElement()
+                if (!e.isDirectory && e.name.endsWith(".so") && e.method == ZipEntry.STORED) {
+                    storedSoCount++
                 }
             }
         }
@@ -109,7 +197,7 @@ object ApkSignerHelper {
                     }
                 }
                 if (eocdOff >= 0) {
-                    val eBuf = ByteBuffer.wrap(tail, eocdOff, 22).order(ByteOrder.LITTLE_ENDIAN)
+                    val eBuf = ByteBuffer.wrap(tail, eocdOff, 22).slice().order(ByteOrder.LITTLE_ENDIAN)
                     val cdSize = eBuf.getInt(12).toLong() and 0xFFFFFFFFL
                     val cdOff = eBuf.getInt(16).toLong() and 0xFFFFFFFFL
                     if (cdSize in 46L..(32L * 1024L * 1024L) && cdOff >= 0 && cdOff + cdSize <= len) {
@@ -131,11 +219,9 @@ object ApkSignerHelper {
                                 val lEx = (lb[2].toInt() and 0xFF) or ((lb[3].toInt() and 0xFF) shl 8)
                                 val dataOff = lfhOff + 30L + lN + lEx
                                 if (name == "resources.arsc") {
-                                    arscStored = true
                                     arscAligned4 = (dataOff % 4L) == 0L
-                                } else if (name.endsWith(".so")) {
-                                    storedSoCount++
-                                    if (dataOff % 16384L == 0L) storedSoAligned16k++
+                                } else if (name.endsWith(".so") && dataOff % 16384L == 0L) {
+                                    storedSoAligned16k++
                                 }
                             }
                             p += 46 + nLen + exLen + cmLen
@@ -146,10 +232,10 @@ object ApkSignerHelper {
         }
 
         return JSONObject()
-            .put("verified", res.isVerified)
-            .put("v1Scheme", res.isVerifiedUsingV1Scheme)
-            .put("v2Scheme", res.isVerifiedUsingV2Scheme)
-            .put("v3Scheme", res.isVerifiedUsingV3Scheme)
+            .put("verified", verified)
+            .put("v1Scheme", v1)
+            .put("v2Scheme", v2)
+            .put("v3Scheme", v3)
             .put("sizeBytes", apkFile.length())
             .put("entryCount", entryCount)
             .put("minSdkVersion", minSdk ?: JSONObject.NULL)

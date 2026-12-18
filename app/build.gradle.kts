@@ -11,8 +11,8 @@ android {
         applicationId = "com.modmcp.app"
         minSdk = 29 // Android 10+
         targetSdk = 34
-        versionCode = 110
-        versionName = "1.1.0"
+        versionCode = 111
+        versionName = "1.1.1"
 
         ndk {
             abiFilters += "arm64-v8a"
